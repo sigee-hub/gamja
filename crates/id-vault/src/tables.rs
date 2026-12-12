@@ -4,11 +4,13 @@
 //! both standalone `TableEngine` and cluster `PooledTableClient::for_platform` implement
 //! `contracts::table::{TablePort, PlatformTableEnsurePort, PartitionDirectoryPort}`.
 
+use crate::crypto::{KeyHierarchy, open_aead, seal_aead};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, PartitionDirectoryPort,
-    PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
-    TablePort,
+    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, MAX_SORT_KEY_BYTES,
+    PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId,
+    TableKey, TableName, TablePort,
     platform_specs::{
         IDP_DIRECTORY_TABLE, IDP_OIDC_TABLE, IDP_TOKENS_TABLE, VAULT_KMS_AUDIT_TABLE,
         VAULT_SECRETS_TABLE, idp_directory_spec, idp_oidc_spec, idp_tokens_spec,
@@ -17,6 +19,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const TTL_ATTR: &str = "expires_at_sec";
@@ -377,12 +380,7 @@ impl VaultStore {
         Ok(resp.items)
     }
 
-    pub fn query_tenant_group(
-        &self,
-        gsi_pk: &str,
-        sk_prefix: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<Item>> {
+    pub(crate) fn tenant_group(&self, gsi_pk: &str, sk_prefix: Option<&str>) -> QueryReq {
         let mut names = BTreeMap::from([("#gpk".to_owned(), "gsi_tenant_group_pk".to_owned())]);
         let mut values = BTreeMap::from([(":v".to_owned(), AttributeValue::S(gsi_pk.to_owned()))]);
         let expression = if let Some(prefix) = sk_prefix {
@@ -392,36 +390,158 @@ impl VaultStore {
         } else {
             "#gpk = :v".to_owned()
         };
-        let mut all = Vec::new();
-        let mut cursor = None;
-        loop {
-            let remaining = limit.saturating_sub(all.len());
-            if remaining == 0 {
-                break;
-            }
-            let page = self.table.query(&QueryReq {
-                table_id: self.ids.vault_secrets,
-                index_name: Some("gsi_tenant_group".to_owned()),
-                key_condition: KeyCondition {
-                    expression: expression.clone(),
-                    expr_attr_names: names.clone(),
-                    expr_attr_values: values.clone(),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-                scan_index_forward: true,
-                limit: remaining.clamp(1, 1024),
-                exclusive_start_key: cursor,
-            })?;
-            all.extend(page.items);
-            if all.len() >= limit || page.last_evaluated_key.is_none() {
-                break;
-            }
-            cursor = page.last_evaluated_key;
+        QueryReq {
+            table_id: self.ids.vault_secrets,
+            index_name: Some("gsi_tenant_group".to_owned()),
+            key_condition: KeyCondition {
+                expression,
+                expr_attr_names: names,
+                expr_attr_values: values,
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: MAX_QUERY_LIMIT,
+            exclusive_start_key: None,
         }
-        Ok(all)
+    }
+
+    pub(crate) fn versions(&self, pk: &str, prefix: &str) -> QueryReq {
+        Self::pk_query(
+            self.ids.vault_secrets,
+            pk,
+            Some(prefix),
+            true,
+            MAX_QUERY_LIMIT,
+        )
+    }
+
+    /// Never fetch more rows than can still fit. Even if every row is filtered
+    /// out, stop at the scan or RPC budget and preserve the storage cursor.
+    pub(crate) fn list_page<T>(
+        &self,
+        mut query: QueryReq,
+        page: ListRequest<'_>,
+        mut project: impl FnMut(Item) -> Result<Option<T>>,
+    ) -> Result<(Vec<T>, Option<String>)> {
+        let mut rows = Vec::new();
+        let mut budget = MAX_QUERY_LIMIT;
+        query.exclusive_start_key = page.start;
+        const MAX_QUERIES: usize = 8;
+        let mut remaining = MAX_QUERIES;
+        loop {
+            remaining -= 1;
+            query.limit = (page.limit - rows.len()).min(budget);
+            let resp = self.table.query(&query)?;
+            if resp.scanned_count > query.limit || resp.items.len() > resp.scanned_count {
+                return Err(Error::corruption("invalid vault list page size"));
+            }
+            budget -= resp.scanned_count;
+            for item in resp.items {
+                if let Some(row) = project(item)? {
+                    rows.push(row);
+                }
+            }
+            let Some(next) = resp.last_evaluated_key else {
+                return Ok((rows, None));
+            };
+            let TableKey {
+                pk: KeyScalar::String(pk),
+                sk: Some(KeyScalar::String(sk)),
+            } = &next
+            else {
+                return Err(Error::corruption("invalid vault list cursor"));
+            };
+            if pk != page.partition
+                || sk.is_empty()
+                || query.exclusive_start_key.as_ref().is_some_and(
+                    |old| !matches!(&old.sk, Some(KeyScalar::String(previous)) if previous < sk),
+                )
+            {
+                return Err(Error::corruption("invalid vault list progress"));
+            }
+            if rows.len() == page.limit || budget == 0 || remaining == 0 {
+                // Only the sort key varies within this authorized partition.
+                let sealed = seal_aead(
+                    &*page.keys.tenant_dek(page.tenant)?,
+                    &page.aad,
+                    sk.as_bytes(),
+                    1,
+                )?;
+                return Ok((rows, Some(URL_SAFE_NO_PAD.encode(sealed))));
+            }
+            query.exclusive_start_key = Some(next);
+        }
+    }
+}
+
+pub(crate) struct ListRequest<'a> {
+    keys: &'a KeyHierarchy,
+    tenant: &'a str,
+    partition: &'a str,
+    aad: Vec<u8>,
+    limit: usize,
+    start: Option<TableKey>,
+}
+
+impl<'a> ListRequest<'a> {
+    pub(crate) fn new(
+        keys: &'a KeyHierarchy,
+        tenant: &'a str,
+        action: &str,
+        partition: &'a str,
+        branch: Option<&str>,
+        body: &Value,
+        fields: (&str, &str, usize),
+    ) -> Result<Self> {
+        let (size, token, max) = fields;
+        let limit = match body.get(size) {
+            None => 100,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| (1..=max as u64).contains(n))
+                .ok_or_else(|| Error::InvalidArgument(format!("invalid {size}").into()))?
+                as usize,
+        };
+        // Bind the exact request scope, allowing only page size to change.
+        let filters: BTreeMap<_, _> = body
+            .as_object()
+            .ok_or_else(|| Error::InvalidArgument("expected list parameters".into()))?
+            .iter()
+            .filter(|(k, _)| k.as_str() != size && k.as_str() != token)
+            .collect();
+        let aad =
+            serde_json::to_vec(&("vault-list-v1", tenant, action, partition, branch, filters))
+                .map_err(Error::backend)?;
+        let invalid = || Error::InvalidArgument(format!("invalid {token}").into());
+        let start = if let Some(value) = body.get(token) {
+            // Bound allocation before base64 decoding, including envelope overhead.
+            const MAX_TOKEN_BYTES: usize = 2 * MAX_SORT_KEY_BYTES;
+            let encoded = value
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= MAX_TOKEN_BYTES)
+                .ok_or_else(invalid)?;
+            let sealed = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+            let raw =
+                open_aead(&*keys.tenant_dek(tenant)?, &aad, &sealed).map_err(|_| invalid())?;
+            let sk = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+            Some(TableKey {
+                pk: KeyScalar::String(partition.to_owned()),
+                sk: Some(KeyScalar::String(sk.to_owned())),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            keys,
+            tenant,
+            partition,
+            aad,
+            limit,
+            start,
+        })
     }
 }
 

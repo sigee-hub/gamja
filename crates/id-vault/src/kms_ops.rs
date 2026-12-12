@@ -7,7 +7,7 @@ use crate::{
     json_fields::req_str,
     kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, key_meta_json, parse_kms_tags},
     kms_crypto::verify_with_key,
-    tables::decode_payload,
+    tables::{ListRequest, decode_payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{authz::MAX_PRINCIPAL_TAGS, iam_actions::kms as kms_act, table::AttributeValue};
@@ -15,6 +15,15 @@ use model::{Error, Result, time::now_ms};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const KMS_PAGE: (&str, &str, usize) = ("Limit", "Marker", 1000);
+fn inventory(field: &str, rows: Vec<Value>, next: Option<String>) -> Value {
+    let mut response = json!({"Truncated": next.is_some()});
+    response[field] = Value::Array(rows);
+    if let Some(marker) = next {
+        response["NextMarker"] = Value::String(marker);
+    }
+    response
+}
 impl KmsService {
     pub(crate) fn delete_alias(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let tenant = caller.principal.namespace();
@@ -40,23 +49,43 @@ impl KmsService {
         Ok(json!({}))
     }
 
-    pub(crate) fn list_aliases(&self, caller: &VerifiedCaller) -> Result<Value> {
+    pub(crate) fn list_aliases(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let tenant = caller.principal.namespace();
         self.authz
             .authorize_caller(caller, kms_act::LIST_ALIASES, "*", &BTreeMap::new())?;
         let gsi_pk = format!("{PK_ALIAS_PREFIX}{tenant}");
-        let items = self.store.query_tenant_group(&gsi_pk, None, 1024)?;
-        let mut out = Vec::new();
-        for item in items {
-            let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
-            if rec.tenant == tenant {
-                out.push(json!({
-                    "AliasName": rec.alias_name,
-                    "AliasArn": rec.alias_arn,
-                    "TargetKeyId": rec.target_key_id,
-                }));
-            }
-        }
+        let page = ListRequest::new(
+            &self.keys,
+            tenant,
+            kms_act::LIST_ALIASES,
+            &gsi_pk,
+            None,
+            body,
+            KMS_PAGE,
+        )?;
+        let target = body
+            .get("KeyId")
+            .map(|_| {
+                self.resolve_key(tenant, req_str(body, "KeyId")?)
+                    .map(|key| key.key_id)
+            })
+            .transpose()?;
+        let (out, next) =
+            self.store
+                .list_page(self.store.tenant_group(&gsi_pk, None), page, |item| {
+                    let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
+                    if rec.tenant == tenant
+                        && target.as_ref().is_none_or(|id| id == &rec.target_key_id)
+                    {
+                        return Ok(Some(json!({
+                            "AliasName": rec.alias_name,
+                            "AliasArn": rec.alias_arn,
+                            "TargetKeyId": rec.target_key_id,
+                        })));
+                    }
+
+                    Ok(None)
+                })?;
         self.audit.record(AuditInput {
             tenant,
             actor: caller.principal.arn(),
@@ -64,7 +93,7 @@ impl KmsService {
             target: "*",
             outcome: "ok",
         })?;
-        Ok(json!({ "Aliases": out, "Truncated": false }))
+        Ok(inventory("Aliases", out, next))
     }
 
     pub(crate) fn describe_key(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
@@ -81,21 +110,33 @@ impl KmsService {
         Ok(json!({ "KeyMetadata": key_meta_json(&meta) }))
     }
 
-    pub(crate) fn list_keys(&self, caller: &VerifiedCaller) -> Result<Value> {
+    pub(crate) fn list_keys(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let tenant = caller.principal.namespace();
         self.authz
             .authorize_caller(caller, kms_act::LIST_KEYS, "*", &BTreeMap::new())?;
         let gsi_pk = format!("KMS#KEY#{tenant}");
-        let items = self.store.query_tenant_group(&gsi_pk, None, 1024)?;
-        let mut out = Vec::new();
-        for item in items {
-            if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned())) {
-                let meta: crate::kms::KmsKeyMeta = decode_payload(&item)?;
-                if meta.tenant == tenant {
-                    out.push(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn }));
-                }
-            }
-        }
+        let page = ListRequest::new(
+            &self.keys,
+            tenant,
+            kms_act::LIST_KEYS,
+            &gsi_pk,
+            None,
+            body,
+            KMS_PAGE,
+        )?;
+
+        let (out, next) =
+            self.store
+                .list_page(self.store.tenant_group(&gsi_pk, None), page, |item| {
+                    if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned())) {
+                        let meta: crate::kms::KmsKeyMeta = decode_payload(&item)?;
+                        if meta.tenant == tenant {
+                            return Ok(Some(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn })));
+                        }
+                    }
+
+                    Ok(None)
+                })?;
         self.audit.record(AuditInput {
             tenant,
             actor: caller.principal.arn(),
@@ -103,7 +144,7 @@ impl KmsService {
             target: "*",
             outcome: "ok",
         })?;
-        Ok(json!({ "Keys": out, "Truncated": false }))
+        Ok(inventory("Keys", out, next))
     }
 
     pub(crate) fn verify(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {

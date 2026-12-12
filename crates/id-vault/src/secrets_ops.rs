@@ -9,7 +9,7 @@ use crate::{
         group_version_stages, meta_to_json, normalize_branch, parse_string_list, parse_tags_array,
         secret_pk,
     },
-    tables::decode_payload,
+    tables::{ListRequest, decode_payload},
 };
 use contracts::{
     authz::MAX_PRINCIPAL_TAGS,
@@ -116,6 +116,8 @@ impl SecretsManager {
         Ok(meta_to_json(&meta))
     }
 
+    const SECRET_PAGE: (&'static str, &'static str, usize) = ("MaxResults", "NextToken", 100);
+
     pub(crate) fn list_secrets(
         &self,
         body: &Value,
@@ -131,23 +133,29 @@ impl SecretsManager {
             .unwrap_or(false);
         let gsi_pk = format!("SECRET#{tenant}");
         let sk_prefix = format!("{branch}#");
-        let items = self
-            .store
-            .query_tenant_group(&gsi_pk, Some(&sk_prefix), 1024)?;
-        let mut out = Vec::new();
-        for item in items {
-            if item.get("sk") != Some(&AttributeValue::S(SK_META.to_owned())) {
-                continue;
-            }
-            let meta: SecretMeta = decode_payload(&item)?;
-            if meta.tenant != tenant || meta.branch != branch {
-                continue;
-            }
-            if !include_planned && meta.deleted_at_ms.is_some() {
-                continue;
-            }
-            out.push(meta_to_json(&meta));
-        }
+        let page = ListRequest::new(
+            &self.keys,
+            tenant,
+            sm_act::LIST_SECRETS,
+            &gsi_pk,
+            Some(branch),
+            body,
+            Self::SECRET_PAGE,
+        )?;
+        let (out, next) = self.store.list_page(
+            self.store.tenant_group(&gsi_pk, Some(&sk_prefix)),
+            page,
+            |item| {
+                if !matches!(item.get("sk"),Some(AttributeValue::S(sk)) if sk == SK_META) {
+                    return Ok(None);
+                }
+                let meta: SecretMeta = decode_payload(&item)?;
+                Ok((meta.tenant == tenant
+                    && meta.branch == branch
+                    && (include_planned || meta.deleted_at_ms.is_none()))
+                .then(|| meta_to_json(&meta)))
+            },
+        )?;
         self.audit.record(AuditInput {
             tenant,
             actor: caller.principal.arn(),
@@ -155,7 +163,12 @@ impl SecretsManager {
             target: "*",
             outcome: "ok",
         })?;
-        Ok(json!({ "SecretList": out }))
+        let mut response = json!({});
+        response["SecretList"] = Value::Array(out);
+        if let Some(token) = next {
+            response["NextToken"] = Value::String(token);
+        }
+        Ok(response)
     }
 
     pub(crate) fn list_version_ids(
@@ -173,13 +186,20 @@ impl SecretsManager {
             &meta.tags,
         )?;
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        let items = self.store.query_pk(
-            self.store.ids.vault_secrets,
+        let page = ListRequest::new(
+            &self.keys,
+            &meta.tenant,
+            sm_act::LIST_SECRET_VERSION_IDS,
             &pk,
-            Some(SK_VER_PREFIX),
-            true,
-            1024,
+            Some(branch),
+            body,
+            Self::SECRET_PAGE,
         )?;
+        let (items, next) =
+            self.store
+                .list_page(self.store.versions(&pk, SK_VER_PREFIX), page, |item| {
+                    Ok(Some(item))
+                })?;
         let versions = version_summaries(items, &meta.version_stages)?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
@@ -190,6 +210,9 @@ impl SecretsManager {
         })?;
         let mut out = json!({ "ARN": meta.arn, "Name": meta.name });
         out["Versions"] = Value::Array(versions);
+        if let Some(token) = next {
+            out["NextToken"] = Value::String(token);
+        }
         Ok(out)
     }
 
