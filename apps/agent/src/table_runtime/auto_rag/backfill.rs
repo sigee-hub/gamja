@@ -331,7 +331,7 @@ impl AutoRagRuntime {
             return Ok((0, 0));
         }
 
-        // Single-snapshot restart idempotency filter: skip already-indexed matching ETags.
+        let derivation = worker.backfill_derivation(policy, target_table_id)?;
         let key_refs: Vec<&str> = matched.iter().map(|o| o.key.as_str()).collect();
         let existing = worker.get_index_records_for_generation(
             &policy.policy_id,
@@ -344,12 +344,12 @@ impl AutoRagRuntime {
         let mut pending: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)> =
             Vec::with_capacity(matched.len());
         for (obj, prev) in matched.into_iter().zip(existing) {
-            if (preserve_existing && prev.is_some())
-                || (obj.size <= policy.max_object_bytes
-                    && prev
-                        .as_ref()
-                        .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str())))
-            {
+            if prev.as_ref().is_some_and(|p| {
+                p.derivation == Some(derivation(obj.content_type.as_deref(), &obj.key))
+                    && (preserve_existing
+                        || (obj.size <= policy.max_object_bytes
+                            && p.source_etag.as_deref() == Some(obj.etag.as_str())))
+            }) {
                 ok_total = ok_total.saturating_add(1);
             } else if obj.size <= policy.max_object_bytes || prev.is_some() {
                 pending.push((obj, prev));

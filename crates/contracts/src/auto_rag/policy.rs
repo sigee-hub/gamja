@@ -147,6 +147,45 @@ impl EmbedEndpointConfig {
     }
 }
 
+/// Identity of a document derivation. Bump the domain version when the
+/// chunker, tokenizer, format tags or embedding preprocessing changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivationFingerprint(pub(crate) [u8; 32]);
+
+impl DerivationFingerprint {
+    pub fn new(
+        policy: &AutoRagPolicy,
+        schema: &crate::table::TableSchema,
+        format_tag: u8,
+        cdc: Option<model::cdc::FastCdcParams>,
+    ) -> Self {
+        // Bucket generation owns provider, model, dimensions and chunk sizing.
+        // API keys and transport permissions never participate.
+        let mut bytes = b"gamja-auto-rag-derivation-v1\0".to_vec();
+        bytes.extend_from_slice(policy.provider_fingerprint().as_bytes());
+        bytes.extend_from_slice(&schema.incarnation_fingerprint().to_be_bytes());
+        bytes.extend_from_slice(&schema.schema_version.to_be_bytes());
+        for name in [
+            policy.effective_sparse_index_name(),
+            policy.effective_vector_index_name(),
+        ] {
+            bytes.extend_from_slice(&(name.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes.push(format_tag);
+        if let Some(params) = cdc {
+            for size in [
+                params.min_bytes(),
+                params.target_bytes(),
+                params.max_bytes(),
+            ] {
+                bytes.extend_from_slice(&(size as u64).to_be_bytes());
+            }
+        }
+        Self(model::crypto::sha256(&bytes))
+    }
+}
+
 /// Bucket-to-Table Storage-Native Auto-RAG indexing policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -188,6 +188,7 @@ mod tests {
         )?;
 
         let idx = DocChunkIndexRecord {
+            derivation: Some(crate::auto_rag::DerivationFingerprint([42; 32])),
             policy_id: "docs-hybrid".into(),
             bucket: "knowledge-base".into(),
             object_key: "guides/intro.md".into(),

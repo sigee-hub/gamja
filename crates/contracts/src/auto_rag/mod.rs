@@ -25,10 +25,10 @@ pub use bucket::{
     is_auto_index_table_conflict, is_auto_index_unsupported_topology,
 };
 pub use policy::{
-    AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, EmbedEndpointConfig,
-    MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES, bucket_auto_index_policy_id,
-    default_bucket_auto_index_table, is_bucket_auto_index_policy_id, validate_free_form_policy_id,
-    validate_policy_id,
+    AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, DerivationFingerprint,
+    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+    bucket_auto_index_policy_id, default_bucket_auto_index_table, is_bucket_auto_index_policy_id,
+    validate_free_form_policy_id, validate_policy_id,
 };
 pub use status::{
     AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicyDlqPage,

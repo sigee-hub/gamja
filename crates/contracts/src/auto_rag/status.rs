@@ -30,6 +30,9 @@ pub struct AutoRagStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocChunkIndexRecord {
+    /// Missing proof permits cleanup by key but never cache reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<super::DerivationFingerprint>,
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,

@@ -37,6 +37,26 @@ struct BackfillStageCtx<'a> {
 }
 
 impl AutoRagWorker {
+    /// Resolve the target schema once per page for the same derivation check as indexing.
+    pub fn backfill_derivation<'a>(
+        &self,
+        policy: &'a AutoRagPolicy,
+        target_table_id: TableId,
+    ) -> Result<impl Fn(Option<&str>, &str) -> contracts::auto_rag::DerivationFingerprint + 'a>
+    {
+        let schema = self.table_target.get_table_schema_by_id(target_table_id)?;
+        let cdc = self.fastcdc;
+        Ok(move |content_type: Option<&str>, key: &str| {
+            let format = super::chunker::ContentFormat::detect(content_type, key);
+            contracts::auto_rag::DerivationFingerprint::new(
+                policy,
+                &schema,
+                format as u8,
+                Some(cdc),
+            )
+        })
+    }
+
     /// Look up persisted [`DocChunkIndexRecord`]s for a batch of keys using a single snapshot.
     pub fn get_index_records_for_generation(
         &self,

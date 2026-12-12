@@ -557,7 +557,8 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
         // No record was returned on failure. Replanning against existing data counts only new writes.
         let recovered = indexer.index_object(req)?;
         assert_eq!(recovered.indexed_chunks, (count - acknowledged) as u64);
-        assert_eq!(recovered.skipped_unchanged_chunks, acknowledged as u64);
+        // Equal rows avoid redundant writes, but no derivation was committed.
+        assert_eq!(recovered.skipped_unchanged_chunks, 0);
         assert_eq!(recovered.record.chunk_item_keys.len(), count);
         assert_eq!(target.chunk_count(&req)?, count);
     }
@@ -573,13 +574,13 @@ fn metadata_preflight_checks_both_counts_independently() -> Result<()> {
     let req = exact_chunk_request(&policy, &[]);
     // Empty strings exercise the real codec limits without building a million table items.
     let mut hashes =
-        build_chunk_record(&req, vec![String::new(); LIMIT], vec![])?.source_chunk_hashes;
+        build_chunk_record(&req, None, vec![String::new(); LIMIT], vec![])?.source_chunk_hashes;
     hashes.push(String::new());
-    assert!(build_chunk_record(&req, hashes, vec![]).is_err());
+    assert!(build_chunk_record(&req, None, hashes, vec![]).is_err());
     let mut keys =
-        build_chunk_record(&req, vec![], vec![Default::default(); LIMIT])?.chunk_item_keys;
+        build_chunk_record(&req, None, vec![], vec![Default::default(); LIMIT])?.chunk_item_keys;
     keys.push(Default::default());
-    assert!(build_chunk_record(&req, vec![], keys).is_err());
+    assert!(build_chunk_record(&req, None, vec![], keys).is_err());
     Ok(())
 }
 
@@ -598,19 +599,24 @@ fn metadata_preflight_checks_each_encoded_field() -> Result<()> {
     req.bucket = &bucket;
     req.etag = Some(&etag);
     req.object_key = &key;
-    build_chunk_record(&req, vec![hash.clone()], vec![(key.clone(), key.clone())])?;
-    assert!(build_chunk_record(&req, vec![hash + "x"], vec![]).is_err());
+    build_chunk_record(
+        &req,
+        None,
+        vec![hash.clone()],
+        vec![(key.clone(), key.clone())],
+    )?;
+    assert!(build_chunk_record(&req, None, vec![hash + "x"], vec![]).is_err());
     for pair in [
         (format!("{key}x"), key.clone()),
         (key.clone(), format!("{key}x")),
     ] {
-        assert!(build_chunk_record(&req, vec![], vec![pair]).is_err());
+        assert!(build_chunk_record(&req, None, vec![], vec![pair]).is_err());
     }
     let over = format!("{bucket}x");
     req.bucket = &over;
-    assert!(build_chunk_record(&req, vec![], vec![]).is_err());
+    assert!(build_chunk_record(&req, None, vec![], vec![]).is_err());
     policy.policy_id.push('x');
-    assert!(build_chunk_record(&exact_chunk_request(&policy, &[]), vec![], vec![]).is_err());
+    assert!(build_chunk_record(&exact_chunk_request(&policy, &[]), None, vec![], vec![]).is_err());
     Ok(())
 }
 
@@ -869,6 +875,81 @@ fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
+}
+
+#[test]
+fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
+    use contracts::auto_rag::codec::{decode_chunk_index, encode_chunk_index};
+
+    let mut policy = recovery_policy(Some(3))?;
+    let target = PartialAckTarget::new(&policy, None)?;
+    let embedder = CountingDenseEmbedder::new(3);
+    let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+    let chunks = [b"unique jade".to_vec(), b"fern".to_vec()];
+    let first = indexer.index_object(exact_chunk_request(&policy, &chunks))?;
+    assert_eq!(embedder.take_embedded_texts().len(), 2);
+    let mut record = decode_chunk_index(&encode_chunk_index(&first.record)?)?;
+    assert!(record.derivation.is_some());
+
+    policy.dense_embed.as_mut().unwrap().api_key =
+        Some(contracts::SecretString::new("rotated-key".to_owned()));
+    let retry = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &chunks)
+    })?;
+    assert_eq!(retry.skipped_unchanged_chunks, 2);
+    assert!(embedder.take_embedded_texts().is_empty());
+
+    policy.dense_embed.as_mut().unwrap().model = "quartz-orbit@r17".into();
+    let request = IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &chunks)
+    };
+    // A failed replacement cannot silently return the previous model's vectors.
+    assert!(
+        AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default())
+            .index_object(request)
+            .is_err()
+    );
+    struct Quartz;
+    impl ChunkEmbedder for Quartz {
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![vec![0.5; 3]; texts.len()])
+        }
+    }
+    let swapped =
+        AutoRagIndexer::new(&target, &Quartz, FastCdcParams::default()).index_object(request)?;
+    assert_eq!(swapped.indexed_chunks, 2);
+    assert_ne!(swapped.record.derivation, record.derivation);
+    assert_eq!(swapped.skipped_unchanged_chunks, 0);
+    record = swapped.record;
+
+    let edited = [chunks[0].clone(), b"beryl".to_vec()];
+    policy.chunk_overlap += 1;
+    let updated = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &edited)
+    })?;
+    assert_eq!(updated.skipped_unchanged_chunks, 0);
+    assert_eq!(embedder.take_embedded_texts(), ["unique jade", "beryl"]);
+    policy.chunk_tokens += 1;
+    let resized = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&updated.record),
+        ..exact_chunk_request(&policy, &edited)
+    })?;
+    assert_eq!(embedder.take_embedded_texts().len(), 2);
+    let mut missing = resized.record;
+    missing.derivation = None;
+    let missing = decode_chunk_index(&encode_chunk_index(&missing)?)?;
+    for prev_record in [Some(&missing), None] {
+        let result = indexer.index_object(IndexObjectRequest {
+            prev_record,
+            ..exact_chunk_request(&policy, &edited)
+        })?;
+        assert_eq!(result.skipped_unchanged_chunks, 0);
+        assert_eq!(embedder.take_embedded_texts().len(), 2);
+    }
+    Ok(())
 }
 
 fn stale_row_from(template: &Item, stale_sk: &str, stale_idx: usize) -> Item {

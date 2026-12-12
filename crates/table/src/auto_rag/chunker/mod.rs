@@ -12,11 +12,13 @@ use std::io::{self, Read};
 
 /// Detected document format guiding logical boundary splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Stable tags feed the persisted document derivation fingerprint.
+#[repr(u8)]
 pub enum ContentFormat {
-    Markdown,
-    Json,
-    Code,
-    PlainText,
+    Markdown = 0,
+    Json = 1,
+    Code = 2,
+    PlainText = 3,
 }
 
 impl ContentFormat {

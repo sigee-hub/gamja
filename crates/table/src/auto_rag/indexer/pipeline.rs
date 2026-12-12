@@ -13,7 +13,7 @@ use crate::auto_rag::{
     store::encode_tagged_index,
 };
 use contracts::{
-    auto_rag::DocChunkIndexRecord,
+    auto_rag::{DerivationFingerprint, DocChunkIndexRecord},
     table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
@@ -61,6 +61,20 @@ impl AutoRagIndexer<'_> {
         validate_object_request(&req)?;
         let attrs = resolve_table_attrs(schema, req.policy)?;
 
+        let derivation = DerivationFingerprint::new(
+            req.policy,
+            schema,
+            ContentFormat::detect(req.content_type, req.object_key) as u8,
+            req.exact_source_chunks.is_none().then_some(self.fastcdc),
+        );
+        // Both reuse paths consume only a record proven to describe this derivation.
+        let mut req = req;
+        req.prev_record = req.prev_record.filter(|prev| {
+            prev.derivation == Some(derivation)
+                && prev.policy_id == req.policy.policy_id
+                && prev.bucket == req.bucket
+                && prev.object_key == req.object_key
+        });
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
             None => diff::split_fastcdc_source_chunks(req.payload, self.fastcdc),
@@ -75,7 +89,8 @@ impl AutoRagIndexer<'_> {
         let existing_items = query_object_items(self.target, schema, &pk)?;
 
         let mut planned = plan_chunks(&req, &source_chunks);
-        if diff_res.exact_match
+        if req.prev_record.is_some()
+            && diff_res.exact_match
             && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
         {
             let chunk_item_keys = req
@@ -85,7 +100,12 @@ impl AutoRagIndexer<'_> {
             return Ok((
                 Vec::new(),
                 IndexedObjectOutcome {
-                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
+                    record: build_chunk_record(
+                        &req,
+                        Some(derivation),
+                        diff_res.new_hashes,
+                        chunk_item_keys,
+                    )?,
                     indexed_chunks: 0,
                     skipped_unchanged_chunks: existing_items.len() as u64,
                 },
@@ -110,7 +130,12 @@ impl AutoRagIndexer<'_> {
         Ok((
             ops,
             IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
+                record: build_chunk_record(
+                    &req,
+                    Some(derivation),
+                    diff_res.new_hashes,
+                    chunk_item_keys,
+                )?,
                 indexed_chunks,
                 skipped_unchanged_chunks,
             },
@@ -186,10 +211,12 @@ fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
 
 pub(super) fn build_chunk_record(
     req: &IndexObjectRequest<'_>,
+    derivation: Option<DerivationFingerprint>,
     source_chunk_hashes: Vec<String>,
     chunk_item_keys: Vec<(String, String)>,
 ) -> Result<DocChunkIndexRecord> {
     let record = DocChunkIndexRecord {
+        derivation,
         policy_id: req.policy.policy_id.clone(),
         bucket: req.bucket.to_owned(),
         object_key: req.object_key.to_owned(),
@@ -333,14 +360,8 @@ fn fast_path_matches_target(
         return false;
     }
     let Some(prev) = req.prev_record else {
-        return planned.is_empty() && existing_items.is_empty();
-    };
-    if prev.policy_id != req.policy.policy_id
-        || prev.bucket != req.bucket
-        || prev.object_key != req.object_key
-    {
         return false;
-    }
+    };
 
     let expected_len = planned.len();
     if prev.chunk_item_keys.len() != expected_len || existing_items.len() != expected_len {
@@ -450,7 +471,8 @@ fn index_existing_items(
             continue;
         };
         let sk = sk.clone();
-        let body_matches_plan = matches_source_identity(&item, req)
+        let body_matches_plan = req.prev_record.is_some()
+            && matches_source_identity(&item, req)
             && matches!(
                 item.get(&attrs.body_attr),
                 Some(AttributeValue::S(body)) if expected_hashes_by_body

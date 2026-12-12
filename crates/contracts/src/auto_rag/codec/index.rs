@@ -77,6 +77,9 @@ pub fn encode_chunk_index_with_prefix(
                 w.write_str_u16(sk, MAX_OBJECT_KEY_BYTES, "chunk_item_sk", ENDIAN)?;
             }
             w.write_u64(record.updated_at_ms, ENDIAN);
+            if let Some(proof) = record.derivation {
+                w.write_bytes(&proof.0);
+            }
             Ok(())
         },
     )
@@ -123,8 +126,15 @@ pub fn decode_chunk_index(bytes: &[u8]) -> Result<DocChunkIndexRecord> {
         chunk_item_keys.push((pk, sk));
     }
     let updated_at_ms = r.read_u64(ENDIAN)?;
+    // A sealed record without a proof remains useful for deleting stale slots.
+    let derivation = if r.is_empty() {
+        None
+    } else {
+        Some(crate::auto_rag::DerivationFingerprint(r.read_bytes()?))
+    };
     r.finish()?;
     Ok(DocChunkIndexRecord {
+        derivation,
         policy_id,
         bucket,
         object_key,

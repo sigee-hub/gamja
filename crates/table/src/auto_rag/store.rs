@@ -768,6 +768,7 @@ mod tests {
         let (_dir, store, slab, engine) = fixture("tagged-idx.img")?;
         for (hashes, tag, chunks) in [(1, 0x00, 0), (128, 0x03, 1), (5000, 0x04, 2)] {
             let rec = DocChunkIndexRecord {
+                derivation: None,
                 policy_id: "policy".into(),
                 bucket: "bucket".into(),
                 object_key: "file".into(),
