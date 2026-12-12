@@ -280,7 +280,9 @@ mod round2_tests {
             issue_interactive_token(svc, "acme", "alice", "web-app", BTreeMap::new()).await?;
 
         // Exchanged token MUST be rejected by interactive session boundary.
-        let exchanged = svc.idp.token_exchange(&tok, "downstream-svc", "openid")?;
+        let exchanged = svc
+            .idp
+            .token_exchange(&tok, "downstream-svc", Some("openid"))?;
         assert!(
             svc.idp
                 .verify_interactive_session_token(
@@ -312,7 +314,7 @@ mod round2_tests {
             .put_json(svc.store.ids.idp_tokens, &rpk, "META", &val, |it| {
                 it.insert("used".to_owned(), AttributeValue::Bool(false));
             })?;
-        let refreshed = svc.idp.refresh_token(&rt, "web-app")?;
+        let refreshed = svc.idp.refresh_token(&rt, "web-app", None)?;
         let claims = svc.idp.verify_access_token(&refreshed.access_token)?;
         assert_eq!(claims.auth_time, Some(stale));
         assert!(
@@ -646,7 +648,7 @@ mod round2_tests {
         svc.store
             .put_json(svc.store.ids.idp_tokens, &rpk, "META", &rval, |_| {})?;
         // First refresh on legacy row MUST succeed (not misclassified as replay!).
-        assert!(svc.idp.refresh_token(&rt, "web-app").is_ok());
+        assert!(svc.idp.refresh_token(&rt, "web-app", None).is_ok());
 
         // R10 & R11: Emailed verification link leads to reachable `/verify-email` UI page,
         // does not mutate on GET, and completes via authenticated POST while preserving edits.

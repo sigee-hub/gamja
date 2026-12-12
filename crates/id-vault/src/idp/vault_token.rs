@@ -148,6 +148,13 @@ impl OidcIdp {
         for (k, v) in &user.principal_tags {
             tags.insert(k.clone(), v.clone());
         }
+        let source = self.scope_client(&claims.tenant, &claims.aud)?;
+        let scope = source.resolve_scope(
+            Some(scope),
+            "",
+            Some(claims.scope.as_deref().unwrap_or_default()),
+            None,
+        )?;
         let vault_claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant: &claims.tenant,
@@ -181,7 +188,7 @@ impl OidcIdp {
             expires_in: DEFAULT_TOKEN_TTL_SECS,
             id_token: None,
             refresh_token: None,
-            scope: Some(scope.to_owned()),
+            scope: Some(scope),
             issued_token_type: Some("urn:ietf:params:oauth:token-type:access_token".to_owned()),
         })
     }
@@ -262,6 +269,7 @@ impl OidcIdp {
         client: &crate::idp::types::OAuthClientRecord,
         scope: &str,
     ) -> Result<TokenResponse> {
+        let scope = client.resolve_scope(Some(scope), "", None, None)?;
         let claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant,
@@ -298,7 +306,7 @@ impl OidcIdp {
             expires_in: DEFAULT_TOKEN_TTL_SECS,
             id_token: None,
             refresh_token: None,
-            scope: Some(scope.to_owned()),
+            scope: Some(scope),
             issued_token_type: None,
         })
     }

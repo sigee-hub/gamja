@@ -511,7 +511,7 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
             client_id: "web-app".to_owned(),
             user_id: "alice".to_owned(),
             redirect_uri: "https://app.acme.com/cb".to_owned(),
-            scope: "openid profile email".to_owned(),
+            scope: Some("openid profile email".to_owned()),
             code_challenge: challenge,
             code_challenge_method: "S256".to_owned(),
             nonce: None,
@@ -525,12 +525,12 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
     let refresh1 = tok1.refresh_token.clone().expect("rt1");
     let tok2 = svc
         .idp
-        .refresh_token(&refresh1, "web-app")
+        .refresh_token(&refresh1, "web-app", None)
         .expect("refresh1");
     let refresh2 = tok2.refresh_token.expect("rt2");
     // Replay refresh1 -> kills family, revoking refresh2 as well!
-    assert!(svc.idp.refresh_token(&refresh1, "web-app").is_err());
-    assert!(svc.idp.refresh_token(&refresh2, "web-app").is_err());
+    assert!(svc.idp.refresh_token(&refresh1, "web-app", None).is_err());
+    assert!(svc.idp.refresh_token(&refresh2, "web-app", None).is_err());
     assert!(svc.audit.verify_chain()? >= 3);
     Ok(())
 }
@@ -899,7 +899,7 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
             client_id: "cli".to_owned(),
             user_id: "alice".to_owned(),
             redirect_uri: "http://localhost/cb".to_owned(),
-            scope: "openid email".to_owned(),
+            scope: Some("openid email".to_owned()),
             code_challenge: challenge,
             code_challenge_method: "S256".to_owned(),
             nonce: None,
@@ -1278,7 +1278,7 @@ async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_
         client_id: "cli".to_owned(),
         user_id: "bob".to_owned(),
         redirect_uri: "http://localhost/cb".to_owned(),
-        scope: "openid".to_owned(),
+        scope: Some("openid".to_owned()),
         code_challenge: challenge,
         code_challenge_method: "S256".to_owned(),
         nonce: None,

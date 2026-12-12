@@ -46,10 +46,7 @@ pub(crate) fn handle_device_authorization(
         Ok(p) => {
             let tenant = p.get("tenant").map(String::as_str).unwrap_or("default");
             let client_id = p.get("client_id").map(String::as_str).unwrap_or("");
-            let scope = p
-                .get("scope")
-                .map(String::as_str)
-                .unwrap_or("openid profile email");
+            let scope = p.get("scope").map(String::as_str);
             match svc.idp.start_device_authorization(tenant, client_id, scope) {
                 Ok(r) => json_resp(StatusCode::OK, &r),
                 Err(e) => json_error_response(&e),
@@ -178,6 +175,7 @@ pub(crate) async fn handle_oauth_authorize(
 }
 
 pub(super) fn decode_authorize(v: Value) -> Result<IssueAuthCodeReq> {
+    validate_scope_type(&v)?;
     serde_json::from_value(v)
         .map_err(|_| Error::InvalidArgument("invalid authorize request".into()))
 }
@@ -213,21 +211,30 @@ pub(crate) async fn handle_oauth_token(
                 )
                 .await
         }
-        "refresh_token" => svc
-            .idp
-            .refresh_token(req_map(&p, "refresh_token")?, req_map(&p, "client_id")?),
+        "refresh_token" => svc.idp.refresh_token(
+            req_map(&p, "refresh_token")?,
+            req_map(&p, "client_id")?,
+            p.get("scope").map(String::as_str),
+        ),
         "urn:ietf:params:oauth:grant-type:device_code" => svc
             .idp
             .exchange_device_code(req_map(&p, "device_code")?, req_map(&p, "client_id")?),
         "urn:ietf:params:oauth:grant-type:token-exchange" => svc.idp.token_exchange(
             req_map(&p, "subject_token")?,
             req_map(&p, "audience")?,
-            p.get("scope").map(String::as_str).unwrap_or("openid"),
+            p.get("scope").map(String::as_str),
         ),
         _ => Err(Error::InvalidArgument(
             format!("unsupported grant_type: {grant}").into(),
         )),
     }
+}
+
+fn validate_scope_type(v: &Value) -> Result<()> {
+    if v.get("scope").is_some_and(|scope| !scope.is_string()) {
+        return Err(Error::InvalidArgument("invalid_scope".into()));
+    }
+    Ok(())
 }
 
 fn parse_form_or_json(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>> {
@@ -237,6 +244,7 @@ fn parse_form_or_json(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<Stri
         .unwrap_or("");
     if ct.contains("application/json") {
         let v = parse_json_or_empty(body)?;
+        validate_scope_type(&v)?;
         let mut map = BTreeMap::new();
         if let Some(obj) = v.as_object() {
             for (k, val) in obj {
