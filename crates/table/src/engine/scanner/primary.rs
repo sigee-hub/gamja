@@ -8,13 +8,55 @@ use crate::{
         projection::validate_key_against_schema,
         store_io::scan_snapshot_range,
     },
+    expr::{CompiledProjection, PathSegment},
     keys,
 };
 use contracts::table::{
-    KeyScalar, KeySchema, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableKey,
+    AttributeType, Item, KeyScalar, KeySchema, QueryReq, QueryResp, ScanReq, ScanResp, TableId,
+    TableKey,
 };
 use model::{Error, Result};
 use volume::Snapshot;
+
+#[cfg(test)]
+mod tests;
+
+/// Physical number keys preserve order but lose the original decimal spelling.
+#[derive(Default)]
+struct KeyProjection<'a> {
+    partition: Option<&'a str>,
+    sort: Option<&'a str>,
+}
+
+impl<'a> KeyProjection<'a> {
+    fn plan(schema: &'a KeySchema, projection: &CompiledProjection) -> Option<Self> {
+        let mut plan = Self::default();
+        let pk = &schema.partition_key;
+        for path in projection.paths() {
+            let [PathSegment::Attr(name)] = path.0.as_slice() else {
+                return None;
+            };
+            if *name == pk.name && pk.kind != AttributeType::Number {
+                plan.partition = Some(&pk.name);
+            } else if let Some(sk) = &schema.sort_key
+                && *name == sk.name
+                && sk.kind != AttributeType::Number
+            {
+                plan.sort = Some(&sk.name);
+            } else {
+                return None;
+            }
+        }
+        Some(plan)
+    }
+
+    fn apply(&self, item: &mut Item) {
+        // Keep the decoded values in place, avoiding a second map and key copies.
+        item.retain(|name, _| {
+            self.partition == Some(name.as_str()) || self.sort == Some(name.as_str())
+        });
+    }
+}
 
 pub(crate) fn primary_query_start_after(
     table_id: TableId,
@@ -49,7 +91,15 @@ pub(super) fn execute_primary_query(
         req.exclusive_start_key.as_ref(),
     )?;
     let max_item_bytes = prepared.schema.max_item_bytes();
-    let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
+    let projection = prepared.proj.as_ref();
+    let keys = projection
+        .filter(|_| prepared.filter.is_none())
+        .and_then(|p| KeyProjection::plan(&prepared.schema.key_schema, p));
+    let mut page = PageCollector::new(
+        req.limit,
+        prepared.filter.as_ref(),
+        projection.filter(|_| keys.is_none()),
+    );
 
     scan_snapshot_range(
         snap,
@@ -65,7 +115,13 @@ pub(super) fn execute_primary_query(
                 return Ok(true);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            // Neither an inline header nor a pointer proves the payload is readable.
+            let mut item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            #[cfg(test)]
+            tests::record_decode(v);
+            if let Some(plan) = &keys {
+                plan.apply(&mut item);
+            }
             page.accept(key, item)?;
             Ok(true)
         },
@@ -103,6 +159,8 @@ pub(super) fn execute_base_scan(
             }
             let key = keys::decode_row_key(req.table_id, k)?;
             let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            #[cfg(test)]
+            tests::record_decode(v);
             page.accept(key, item)?;
             Ok(!page.is_full())
         },

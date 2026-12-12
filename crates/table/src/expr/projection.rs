@@ -24,6 +24,11 @@ impl CompiledProjection {
         Ok(Self { paths })
     }
 
+    /// Alias-resolved, disjoint paths for storage projection planning.
+    pub(crate) fn paths(&self) -> &[AttrPath] {
+        &self.paths
+    }
+
     /// Applies the projection to `item`, returning a sparse `Item`.
     pub fn apply(&self, item: &Item) -> Result<Item> {
         Ok(project_map(item, &self.paths, 0))
