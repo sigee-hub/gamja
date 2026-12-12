@@ -15,7 +15,10 @@ use crate::{
             build_claims_struct,
         },
         simulate,
-        types::{DeviceAuthReply, SimulateTokenReq, SimulateTokenResp, TokenResponse, UserStatus},
+        types::{
+            DeviceAuthReply, OAuthClientRecord, SimulateTokenReq, SimulateTokenResp, TokenResponse,
+            UserStatus,
+        },
     },
     tables::{VaultStore, set_ttl},
 };
@@ -69,18 +72,13 @@ pub struct IssueAuthCodeReq {
     pub client_id: String,
     pub user_id: String,
     pub redirect_uri: String,
-    #[serde(default = "default_scope")]
-    pub scope: String,
+    pub scope: Option<String>,
     pub code_challenge: String,
     pub code_challenge_method: String,
     #[serde(default)]
     pub nonce: Option<String>,
     #[serde(default)]
     pub session_tags: BTreeMap<String, String>,
-}
-
-fn default_scope() -> String {
-    "openid profile email".to_owned()
 }
 
 struct MintUserReq<'a> {
@@ -168,11 +166,7 @@ impl OidcIdp {
                 "OAuth 2.1 requires PKCE code_challenge_method=S256".into(),
             ));
         }
-        let client = self
-            .dir
-            .get_client(&req.tenant, &req.client_id)?
-            .filter(|c| c.enabled)
-            .ok_or(Error::Unauthorized)?;
+        let client = self.scope_client(&req.tenant, &req.client_id)?;
         if !client.redirect_uris.iter().any(|u| u == &req.redirect_uri) {
             return Err(Error::InvalidArgument("redirect_uri not registered".into()));
         }
@@ -185,7 +179,12 @@ impl OidcIdp {
             client_id: req.client_id.clone(),
             user_id: req.user_id.clone(),
             redirect_uri: req.redirect_uri.clone(),
-            scope: req.scope.clone(),
+            scope: client.resolve_scope(
+                req.scope.as_deref(),
+                OAuthClientRecord::INTERACTIVE_DEFAULT,
+                None,
+                None,
+            )?,
             code_challenge: req.code_challenge.clone(),
             nonce: req.nonce.clone(),
             session_tags: req.session_tags.clone(),
@@ -207,7 +206,7 @@ impl OidcIdp {
         &self,
         tenant: &str,
         client_id: &str,
-        scope: &str,
+        scope: Option<&str>,
     ) -> Result<DeviceAuthReply> {
         device::start_device_authorization(
             &self.store,
@@ -276,7 +275,9 @@ impl OidcIdp {
             tenant: &rec.tenant,
             user_id: &rec.user_id,
             client_id: &rec.client_id,
-            scope: &rec.scope,
+            scope: &self
+                .scope_client(&rec.tenant, &rec.client_id)?
+                .resolve_scope(None, &rec.scope, None, None)?,
             nonce: rec.nonce,
             session_tags: &rec.session_tags,
             existing_family: None,
@@ -296,7 +297,9 @@ impl OidcIdp {
             tenant: &tenant,
             user_id: &user_id,
             client_id,
-            scope: &scope,
+            scope: &self
+                .scope_client(&tenant, client_id)?
+                .resolve_scope(None, &scope, None, None)?,
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
@@ -306,7 +309,12 @@ impl OidcIdp {
     }
 
     /// Refresh token rotation with instant family kill on replay (`gsi_family_id`).
-    pub fn refresh_token(&self, refresh_token: &str, client_id: &str) -> Result<TokenResponse> {
+    pub fn refresh_token(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+        requested: Option<&str>,
+    ) -> Result<TokenResponse> {
         let pk = format!("{PK_REFRESH_PREFIX}{refresh_token}");
         let (mut rec, raw_prev): (StoredRefreshToken, String) = self
             .store
@@ -326,6 +334,8 @@ impl OidcIdp {
         if rec.used {
             return self.deny_refresh_replay(&rec);
         }
+        let client = self.scope_client(&rec.tenant, client_id)?;
+        let scope = client.resolve_scope(requested, &rec.scope, Some(&rec.scope), None)?;
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
         let fid = rec.family_id.clone();
@@ -351,7 +361,7 @@ impl OidcIdp {
             tenant: &rec.tenant,
             user_id: &rec.user_id,
             client_id: &rec.client_id,
-            scope: &rec.scope,
+            scope: &scope,
             nonce: None,
             session_tags: &rec.session_tags,
             existing_family: Some(rec.family_id),
@@ -404,14 +414,14 @@ impl OidcIdp {
         &self,
         subject_token: &str,
         audience: &str,
-        scope: &str,
+        scope: Option<&str>,
     ) -> Result<TokenResponse> {
         if audience.is_empty() || audience == VAULT_BEARER_AUDIENCE {
             return Err(Error::Unauthorized);
         }
         let claims = self.verify_access_token(subject_token)?;
         // Audience must be an enabled registered OAuth client in the same tenant.
-        let _client = self
+        let client = self
             .dir
             .get_client(&claims.tenant, audience)?
             .filter(|c| c.enabled)
@@ -427,7 +437,12 @@ impl OidcIdp {
             tenant: &claims.tenant,
             user_id: &user.user_id,
             client_id: audience,
-            scope,
+            scope: &client.resolve_scope(
+                scope,
+                "openid",
+                Some(claims.scope.as_deref().unwrap_or_default()),
+                Some(&self.scope_client(&claims.tenant, &claims.aud)?),
+            )?,
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
@@ -436,6 +451,13 @@ impl OidcIdp {
         })?;
         resp.issued_token_type = Some("urn:ietf:params:oauth:token-type:access_token".to_owned());
         Ok(resp)
+    }
+
+    pub(super) fn scope_client(&self, tenant: &str, client_id: &str) -> Result<OAuthClientRecord> {
+        self.dir
+            .get_client(tenant, client_id)?
+            .filter(|c| c.enabled)
+            .ok_or(Error::Unauthorized)
     }
 
     pub fn verify_access_token(&self, token: &str) -> Result<OidcClaims> {

@@ -287,7 +287,7 @@ mod security_tests {
 
         let dev = svc
             .idp
-            .start_device_authorization("acme", "cli-app", "openid")?;
+            .start_device_authorization("acme", "cli-app", Some("openid"))?;
 
         // Unauthenticated approval must fail with 401.
         let unauth = svc
@@ -367,7 +367,7 @@ mod security_tests {
             client_id: "cli-app".to_owned(),
             user_id: "alice".to_owned(),
             redirect_uri: "https://app.example/cb".to_owned(),
-            scope: "openid".to_owned(),
+            scope: Some("openid".to_owned()),
             code_challenge: challenge,
             code_challenge_method: "S256".to_owned(),
             nonce: None,
@@ -407,7 +407,7 @@ mod security_tests {
             let b = Arc::clone(&rt_barrier);
             rt_handles.push(tokio::spawn(async move {
                 b.wait().await;
-                idp.refresh_token(&r, "cli-app")
+                idp.refresh_token(&r, "cli-app", None)
             }));
         }
         let mut rt_ok = 0usize;
@@ -425,7 +425,7 @@ mod security_tests {
         // Replay contention killed the refresh family: successor refresh token MUST be unusable!
         let succ = successor_refresh.expect("winning rotation returned successor refresh token");
         assert!(
-            svc.idp.refresh_token(&succ, "cli-app").is_err(),
+            svc.idp.refresh_token(&succ, "cli-app", None).is_err(),
             "replayed refresh token must leave successor family unusable"
         );
         Ok(())

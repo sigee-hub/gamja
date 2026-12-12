@@ -171,6 +171,46 @@ pub struct OAuthClientRecord {
     pub created_at_ms: u64,
 }
 
+impl OAuthClientRecord {
+    pub(super) const INTERACTIVE_DEFAULT: &str = "openid profile email";
+
+    /// Explicit requests are all-or-nothing. Only omitted defaults can be
+    /// trimmed to the current registration and the subject's delegation.
+    pub(super) fn resolve_scope(
+        &self,
+        requested: Option<&str>,
+        default: &str,
+        delegation: Option<&str>,
+        source: Option<&Self>,
+    ) -> Result<String> {
+        let mut allowed: BTreeSet<_> = self.allowed_scopes.iter().map(String::as_str).collect();
+        if let Some(granted) = delegation {
+            let granted: BTreeSet<_> = granted.split_ascii_whitespace().collect();
+            allowed.retain(|token| granted.contains(token));
+        }
+        if let Some(source) = source {
+            let source: BTreeSet<_> = source.allowed_scopes.iter().map(String::as_str).collect();
+            allowed.retain(|token| source.contains(token));
+        }
+        let mut seen = BTreeSet::new();
+        let mut scopes = Vec::new();
+        for token in requested.unwrap_or(default).split_ascii_whitespace() {
+            if !allowed.contains(token)
+                || !token
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+            {
+                if requested.is_some() {
+                    return Err(Error::InvalidArgument("invalid_scope".into()));
+                }
+            } else if seen.insert(token) {
+                scopes.push(token);
+            }
+        }
+        Ok(scopes.join(" "))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
