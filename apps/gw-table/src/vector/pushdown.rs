@@ -2,14 +2,14 @@
 //! for multi-partition vector, hybrid, and multi-vector queries.
 
 use super::http::VectorGatewayBackend;
+use crate::mapper::batch::ReadRoutes;
 use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
-use contracts::table::is_partition_moved_error;
 use contracts::table::{
-    BatchGetReq, BatchGetTableKeys, GetItemReq, Item, MAX_BATCH_GET_ITEMS, PartitionId,
-    PartitionRange, TableId, TableKey, TablePort, TableSchema, VectorSearchPort,
+    BatchGetReq, BatchGetTableKeys, Item, MAX_BATCH_GET_ITEMS, PartitionRange, TableId, TableKey,
+    TableSchema, VectorSearchPort, batch_read,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -60,17 +60,8 @@ where
     results.into_iter().collect()
 }
 
-struct HydrateBatchJob {
-    port: Arc<dyn TablePort>,
-    keys: Vec<TableKey>,
-}
-
-struct PartitionBatchOutcome {
-    items: Vec<(Vec<u8>, Item)>,
-    moved_keys: Vec<TableKey>,
-}
-
-/// Hydrates at most `keys.len()` (`<= top_k`) winning items via partition-routed `BatchGet`.
+/// The merge pipeline visits winners in rank order. Keep their original keys
+/// even when the projected response no longer contains the stripped attribute.
 pub(crate) fn hydrate_missing_items(
     schema: &TableSchema,
     keys: &[TableKey],
@@ -78,172 +69,62 @@ pub(crate) fn hydrate_missing_items(
     strip_attr: Option<&str>,
     executor: &dyn PartitionExecutor,
 ) -> Result<HashMap<Vec<u8>, Item>, DynamoError> {
-    if keys.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(keys.len());
-    let mut grouped: BTreeMap<PartitionId, Vec<TableKey>> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
     for key in keys {
-        let comp = canonical_key_bytes(key)?;
-        if !seen.insert(comp) {
-            continue;
+        if seen.insert(canonical_key_bytes(key)?) {
+            unique.push(key.clone());
         }
-        let pk_bytes = key
-            .encode_partition_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
-        let range = executor.route_key(schema.id, &pk_bytes)?;
-        grouped.entry(range.id).or_default().push(key.clone());
     }
-
-    if grouped.len() <= 1 {
-        let Some((pid, part_keys)) = grouped.into_iter().next() else {
-            return Ok(HashMap::new());
-        };
-        let port = executor.port_for_partition(schema.id, pid)?;
-        let outcome = fetch_partition_batch(
-            schema,
-            port.as_ref(),
-            &part_keys,
-            consistent_read,
-            strip_attr,
-        )?;
-        let mut merged: HashMap<Vec<u8>, Item> = outcome.items.into_iter().collect();
-        for (comp, item) in hydrate_moved_keys(
-            schema,
-            &outcome.moved_keys,
-            consistent_read,
-            strip_attr,
-            executor,
-        )? {
-            merged.insert(comp, item);
-        }
-        return Ok(merged);
-    }
-
-    let mut jobs = Vec::with_capacity(grouped.len());
-    for (pid, part_keys) in grouped {
-        let port = executor.port_for_partition(schema.id, pid)?;
-        jobs.push(HydrateBatchJob {
-            port,
-            keys: part_keys,
-        });
-    }
-
-    let schema_owned = schema.clone();
-    let strip_owned = strip_attr.map(str::to_owned);
-    let outcomes = model::exec::global_fanout_pool()
-        .map(jobs, move |job| {
-            fetch_partition_batch(
-                &schema_owned,
-                job.port.as_ref(),
-                &job.keys,
-                consistent_read,
-                strip_owned.as_deref(),
-            )
-        })
-        .map_err(|_| {
-            DynamoError::new(
-                DynamoErrorCode::InternalServerError,
-                "partition hydration worker panicked",
-            )
-        })?;
-
-    let mut merged = HashMap::with_capacity(keys.len());
-    let mut moved_keys = Vec::new();
-    for outcome in outcomes {
-        let outcome = outcome?;
-        for (comp, item) in outcome.items {
-            merged.insert(comp, item);
-        }
-        moved_keys.extend(outcome.moved_keys);
-    }
-    for (comp, item) in
-        hydrate_moved_keys(schema, &moved_keys, consistent_read, strip_attr, executor)?
-    {
-        merged.insert(comp, item);
-    }
-    Ok(merged)
-}
-
-fn fetch_partition_batch(
-    schema: &TableSchema,
-    port: &dyn TablePort,
-    keys: &[TableKey],
-    consistent_read: bool,
-    strip_attr: Option<&str>,
-) -> Result<PartitionBatchOutcome, DynamoError> {
-    let mut items = Vec::with_capacity(keys.len());
-    let mut moved_keys = Vec::new();
-    for chunk in keys.chunks(MAX_BATCH_GET_ITEMS) {
-        let req = BatchGetReq {
-            tables: vec![BatchGetTableKeys {
-                table_id: schema.id,
-                keys: chunk.to_vec(),
-                consistent_read,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            }],
-        };
-        match port.batch_get(&req) {
-            Ok(resp) => {
-                for table_items in resp.tables {
-                    for mut item in table_items.items {
-                        let key = TableKey::from_item(&item, &schema.key_schema)
-                            .map_err(|e| DynamoError::validation(e.to_string()))?;
-                        let comp = canonical_key_bytes(&key)?;
+    let mut hydrated = HashMap::new();
+    for chunk in unique.chunks(MAX_BATCH_GET_ITEMS) {
+        let mut pending = chunk;
+        // At most one page per winner. Every successful page consumes at
+        // least one occurrence, even if the row was deleted after ranking.
+        while !pending.is_empty() {
+            let req = BatchGetReq {
+                page_bytes: None,
+                tables: vec![BatchGetTableKeys {
+                    table_id: schema.id,
+                    keys: pending.to_vec(),
+                    consistent_read,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                }],
+            };
+            let mut keys = pending.iter();
+            let consumed = batch_read::visit(
+                &req,
+                schema.max_item_bytes(),
+                usize::MAX,
+                &ReadRoutes(executor),
+                |_, item| {
+                    let key = keys.next().ok_or_else(|| {
+                        DynamoError::new(
+                            DynamoErrorCode::InternalServerError,
+                            "unexpected vector hydration occurrence",
+                        )
+                    })?;
+                    if let Some(mut row) = item {
                         if let Some(attr) = strip_attr {
-                            item.remove(attr);
+                            row.remove(attr);
                         }
-                        items.push((comp, item));
+                        hydrated.insert(canonical_key_bytes(key)?, row);
                     }
-                }
+                    Ok(true)
+                },
+            )?
+            .processed;
+            if consumed == 0 {
+                return Err(DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    "vector hydration made no progress",
+                ));
             }
-            Err(err) if is_partition_moved_error(&err) => {
-                moved_keys.extend_from_slice(chunk);
-            }
-            Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
+            pending = &pending[consumed..];
         }
     }
-    Ok(PartitionBatchOutcome { items, moved_keys })
-}
-
-fn hydrate_moved_keys(
-    schema: &TableSchema,
-    moved_keys: &[TableKey],
-    consistent_read: bool,
-    strip_attr: Option<&str>,
-    executor: &dyn PartitionExecutor,
-) -> Result<Vec<(Vec<u8>, Item)>, DynamoError> {
-    if moved_keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let _ = executor.refresh_directory(schema.id)?;
-    let mut out = Vec::with_capacity(moved_keys.len());
-    for key in moved_keys {
-        let pk_bytes = key
-            .encode_partition_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
-        let fresh = executor.route_key(schema.id, &pk_bytes)?;
-        let fresh_port = executor.port_for_partition(schema.id, fresh.id)?;
-        let got = fresh_port
-            .get_item(&GetItemReq {
-                table_id: schema.id,
-                key: key.clone(),
-                consistent_read,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        if let Some(mut item) = got.item {
-            let comp = canonical_key_bytes(key)?;
-            if let Some(attr) = strip_attr {
-                item.remove(attr);
-            }
-            out.push((comp, item));
-        }
-    }
-    Ok(out)
+    Ok(hydrated)
 }
 
 pub(crate) fn canonical_key_bytes(key: &TableKey) -> Result<Vec<u8>, DynamoError> {
@@ -257,8 +138,8 @@ mod tests {
     use crate::test_support::{MapCluster, TestTablePort, impl_table_port, make_schema, split_dir};
     use contracts::table::{
         AttributeValue, BatchGetResp, BatchGetTableItems, CompactVectorsReq, CompactVectorsResp,
-        GetItemResp, HybridQueryReq, HybridQueryResp, KeyScalar, MultiVectorQueryReq,
-        MultiVectorQueryResp, VectorQueryReq, VectorQueryResp, partition_out_of_split_range,
+        HybridQueryReq, HybridQueryResp, KeyScalar, MultiVectorQueryReq, MultiVectorQueryResp,
+        PartitionId, VectorQueryReq, VectorQueryResp, partition_out_of_split_range,
     };
     use model::{Error as ModelError, Result as ModelResult};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -414,15 +295,6 @@ mod tests {
     }
 
     impl TestTablePort for MockHydratePort {
-        fn get_item(&self, req: &GetItemReq) -> ModelResult<GetItemResp> {
-            let KeyScalar::String(pk) = &req.key.pk else {
-                return Ok(GetItemResp { item: None });
-            };
-            Ok(GetItemResp {
-                item: self.items.get(pk).cloned(),
-            })
-        }
-
         fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
             if self.panic_batch {
                 panic!("simulated hydration worker panic");
@@ -430,22 +302,23 @@ mod tests {
             if self.fail_moved_once.swap(false, Ordering::AcqRel) {
                 return Err(partition_out_of_split_range(TableId(1), 1));
             }
-            let mut found = Vec::new();
-            for tbl in &req.tables {
-                for key in &tbl.keys {
-                    if let KeyScalar::String(pk) = &key.pk
-                        && let Some(item) = self.items.get(pk)
-                    {
-                        found.push(item.clone());
-                    }
-                }
-            }
             Ok(BatchGetResp {
-                tables: vec![BatchGetTableItems {
-                    table_id: TableId(1),
-                    items: found,
-                    unprocessed_keys: Vec::new(),
-                }],
+                tables: req
+                    .tables
+                    .iter()
+                    .map(|t| BatchGetTableItems {
+                        table_id: t.table_id,
+                        items: t
+                            .keys
+                            .iter()
+                            .filter_map(|k| match &k.pk {
+                                KeyScalar::String(pk) => self.items.get(pk).cloned(),
+                                _ => None,
+                            })
+                            .collect(),
+                        unprocessed_keys: Vec::new(),
+                    })
+                    .collect(),
             })
         }
     }
@@ -467,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn hydrate_missing_items_handles_parallel_moved_fallback_and_panic() {
+    fn hydrate_missing_items_handles_parallel_move_and_panic() {
         let schema = make_schema(1, "docs", false, 0, 0);
         let dir = split_dir(TableId(1), 1, &["m"]);
         let p1 = Arc::new(MockHydratePort {
@@ -516,6 +389,6 @@ mod tests {
         let err =
             hydrate_missing_items(&schema, &keys, false, None, panic_exec.as_ref()).unwrap_err();
         assert_eq!(err.code, DynamoErrorCode::InternalServerError);
-        assert!(err.message.contains("hydration worker panicked"));
+        assert!(err.message.contains("panic"));
     }
 }

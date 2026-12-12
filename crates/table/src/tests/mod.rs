@@ -818,6 +818,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         }],
     })?;
     let bg = src.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid3,
             keys: vec![tkey("t-0", Some(0)), tkey("t-1", Some(1))],

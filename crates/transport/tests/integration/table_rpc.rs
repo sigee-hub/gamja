@@ -526,6 +526,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     assert_eq!(
         gw.batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![tkey("pk-1", "sk-1")],

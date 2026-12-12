@@ -111,6 +111,7 @@ fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
     ));
     assert!(matches!(
         eng2.batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid2,
                 keys: vec![out],

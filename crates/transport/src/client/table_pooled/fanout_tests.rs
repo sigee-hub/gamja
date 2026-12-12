@@ -138,7 +138,11 @@ impl TablePort for FanoutAgent {
         if let Some(first) = req.tables.first() {
             self.check_moved(first.table_id)?;
         }
-        self.probe.arrive();
+        // Only the initial scatter is concurrent. A blocked head may be
+        // retried alone after all outstanding credits have been returned.
+        if self.probe.max_in_flight.load(Ordering::Acquire) < self.probe.parties {
+            self.probe.arrive();
+        }
         let guard = self.rows.lock();
         let mut tables = Vec::new();
         for entry in &req.tables {
@@ -628,12 +632,13 @@ fn four_partition_parallel_fanout_executes_concurrently_and_merges_deterministic
     let mv_keys: Vec<TableKey> = mv.items.iter().map(|h| h.key.clone()).collect();
     assert_eq!(pk_strings(&mv_keys), vec!["g1", "n1", "a1"]);
 
-    // 4. batch_get: scrambled keys across all 4 partitions execute concurrently and merge in PartitionId order.
+    // 4. batch_get: scrambled keys across all 4 partitions execute concurrently and merge in request order.
     cluster.probe.reset(true);
     let bg = cluster.cli.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
-            keys: ["z1", "a_unp", "n1", "g1", "z_unp", "a1", "g_unp", "n_unp"]
+            keys: ["z1", "a1", "n1", "g1", "z_unp", "a_unp", "g_unp", "n_unp"]
                 .into_iter()
                 .map(s_key)
                 .collect(),
@@ -646,11 +651,11 @@ fn four_partition_parallel_fanout_executes_concurrently_and_merges_deterministic
     assert_eq!(cluster.probe.max_in_flight.load(Ordering::Acquire), 4);
     assert_eq!(
         item_pk_strings(&bg.tables[0].items),
-        vec!["a1", "g1", "n1", "z1"]
+        vec!["z1", "a1", "n1", "g1"]
     );
     assert_eq!(
         pk_strings(&bg.tables[0].unprocessed_keys),
-        vec!["a_unp", "g_unp", "n_unp", "z_unp"]
+        vec!["z_unp", "a_unp", "g_unp", "n_unp"]
     );
 
     // 5. batch_write: puts + deletes + unprocessed across all 4 partitions execute concurrently.
@@ -694,6 +699,7 @@ fn four_partition_parallel_fanout_executes_concurrently_and_merges_deterministic
     cluster.probe.reset(false);
     let prev_p2_gets = cluster.agents[1].batch_get_calls.load(Ordering::Acquire);
     let single_bg = cluster.cli.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: vec![s_key("a1"), s_key("a2")],
@@ -758,6 +764,7 @@ fn four_partition_fanout_preserves_stale_directory_retry_semantics() -> Result<(
         .fail_moved_epoch
         .store(cluster.epoch.load(Ordering::Acquire), Ordering::Release);
     let bg = cluster.cli.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: ["z1", "n1", "g1", "a1", "g_unp", "z_unp"]
@@ -775,10 +782,11 @@ fn four_partition_fanout_preserves_stale_directory_retry_semantics() -> Result<(
         .iter()
         .map(|a| a.batch_get_calls.load(Ordering::Acquire))
         .collect();
-    assert_eq!(bg_counts, vec![1, 2, 1, 1]);
+    // Partition 2 also receives the isolated head-credit retry for g_unp.
+    assert_eq!(bg_counts, vec![1, 3, 1, 1]);
     assert_eq!(
         item_pk_strings(&bg.tables[0].items),
-        vec!["a1", "g1", "n1", "z1"]
+        vec!["z1", "n1", "g1", "a1"]
     );
     assert_eq!(
         pk_strings(&bg.tables[0].unprocessed_keys),
@@ -825,6 +833,7 @@ fn four_partition_fanout_preserves_stale_directory_retry_semantics() -> Result<(
     }
     cluster.probe.reset(true);
     let bg_all = cluster.cli.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: ["z1", "n1", "g1", "a1"].into_iter().map(s_key).collect(),
@@ -838,7 +847,7 @@ fn four_partition_fanout_preserves_stale_directory_retry_semantics() -> Result<(
     assert_eq!(cluster.probe.max_in_flight.load(Ordering::Acquire), 4);
     assert_eq!(
         item_pk_strings(&bg_all.tables[0].items),
-        vec!["a1", "g1", "n1", "z1"]
+        vec!["z1", "n1", "g1", "a1"]
     );
 
     cluster.shutdown()
@@ -895,6 +904,7 @@ fn directory_lookup_failure_fails_closed_without_misrouting_to_primary() -> Resu
 
     let err_bg = failing_cli
         .batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![s_key("a1")],

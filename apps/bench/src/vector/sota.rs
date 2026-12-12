@@ -489,6 +489,7 @@ pub fn bench_multi_partition_pushdown(
                     let shard = &shards[p];
                     scope.spawn(move || {
                         shard.batch_get(&BatchGetReq {
+                            page_bytes: None,
                             tables: vec![BatchGetTableKeys {
                                 table_id: tid,
                                 keys: keys.clone(),

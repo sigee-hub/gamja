@@ -467,6 +467,7 @@ impl TablePort for ShardedMemTable {
                     continue;
                 }
                 let sub = self.shards[shard_idx].primary.batch_get(&BatchGetReq {
+                    page_bytes: None,
                     tables: vec![contracts::table::BatchGetTableKeys {
                         table_id: table_req.table_id,
                         keys,

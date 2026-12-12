@@ -214,6 +214,7 @@ pub(super) fn load_fences(
         .map(|p| path_key(scope_key, &fence_sk(p)))
         .collect();
     let resp = tables.tables().batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys,

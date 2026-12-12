@@ -963,6 +963,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
 
     // 4. batch_get groups keys by partition and merges items + unprocessed_keys.
     let bg = cli.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: ["alpha", "beta_unp", "mango", "zeta_unp"]
@@ -978,7 +979,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         }],
     })?;
     assert_eq!(bg.tables.len(), 1);
-    assert_eq!(item_pks(&bg.tables[0].items), vec!["alpha", "mango"]);
+    assert_eq!(item_pks(&bg.tables[0].items), vec!["alpha"]);
     let unp_pks: Vec<String> = bg.tables[0]
         .unprocessed_keys
         .iter()
@@ -987,10 +988,14 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
             _ => panic!("expected S"),
         })
         .collect();
-    assert_eq!(unp_pks, vec!["beta_unp", "zeta_unp"]);
+    assert_eq!(unp_pks, vec!["beta_unp", "mango", "zeta_unp"]);
     assert_eq!(
         *agent_a.batch_get_keys.lock(),
-        vec!["alpha".to_owned(), "beta_unp".to_owned()]
+        vec![
+            "alpha".to_owned(),
+            "beta_unp".to_owned(),
+            "beta_unp".to_owned()
+        ]
     );
     assert_eq!(
         *agent_b.batch_get_keys.lock(),

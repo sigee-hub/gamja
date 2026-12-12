@@ -967,6 +967,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let resp = t
             .tables()
             .batch_get(&contracts::table::BatchGetReq {
+                page_bytes: None,
                 tables: vec![contracts::table::BatchGetTableKeys {
                     table_id: mp_tid,
                     keys,
@@ -1088,6 +1089,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let resp = t
             .tables()
             .batch_get(&contracts::table::BatchGetReq {
+                page_bytes: None,
                 tables: vec![contracts::table::BatchGetTableKeys {
                     table_id: mp_tid,
                     keys,

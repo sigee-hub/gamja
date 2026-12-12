@@ -92,7 +92,10 @@ impl PlatformFunctionMetadataStore {
             let response = store
                 .client
                 .tables()
-                .batch_get(&BatchGetReq { tables })
+                .batch_get(&BatchGetReq {
+                    page_bytes: None,
+                    tables,
+                })
                 .map_err(service_error)?;
             if response.tables.len() != 1 + usize::from(!intent.versions.is_empty()) {
                 return Err(service_error("incomplete cleanup reference check"));

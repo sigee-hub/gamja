@@ -82,7 +82,7 @@ pub fn encode_rpc_request_versioned(
     })
 }
 
-impl Writer<'_> {
+impl<B: super::batch::WireSink> Writer<'_, B> {
     fn write_names_map(&mut self, map: &BTreeMap<String, String>) -> Result<()> {
         self.len_u32(map.len(), "expression attribute names")?;
         for (k, v) in map {
@@ -92,6 +92,20 @@ impl Writer<'_> {
         Ok(())
     }
 
+    pub(super) fn write_batch_entry(
+        &mut self,
+        entry: &crate::table::BatchGetTableKeys,
+        keys: &[crate::table::TableKey],
+    ) -> Result<()> {
+        self.u64(entry.table_id.0);
+        self.vec(keys, Self::write_key)?;
+        self.bool(entry.consistent_read);
+        self.opt(entry.projection_expr.as_deref(), |w, s| w.str(s))?;
+        self.write_names_map(&entry.expr_attr_names)
+    }
+}
+
+impl Writer<'_> {
     fn write_expr_parts(
         &mut self,
         expr: &str,
@@ -410,14 +424,12 @@ impl Writer<'_> {
 
     fn write_batch_get(&mut self, r: &BatchGetReq) -> Result<()> {
         r.validate()?;
-        self.u8(6);
-        self.vec(&r.tables, |w, t| {
-            w.u64(t.table_id.0);
-            w.vec(&t.keys, Self::write_key)?;
-            w.bool(t.consistent_read);
-            w.opt(t.projection_expr.as_deref(), |w, s| w.str(s))?;
-            w.write_names_map(&t.expr_attr_names)
-        })
+        self.u8(32);
+        self.opt(r.page_bytes.as_ref(), |w, bytes| {
+            w.u32(*bytes);
+            Ok(())
+        })?;
+        self.vec(&r.tables, |w, t| w.write_batch_entry(t, &t.keys))
     }
 
     fn write_batch_write(&mut self, r: &BatchWriteReq) -> Result<()> {

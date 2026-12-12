@@ -4,6 +4,7 @@
 //! ports, and compact `GJTB01` binary wire codecs. Zero `volume`, `pool`, or HTTP runtime
 //! dependencies cross this boundary.
 
+pub mod batch_read;
 pub mod branch_rpc;
 pub mod codec;
 pub mod conflict;

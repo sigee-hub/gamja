@@ -257,6 +257,7 @@ impl KvEngine {
             let mut pending = chunk.to_vec();
             for _attempt in 0..=MAX_UNPROCESSED_RETRIES {
                 let req = BatchGetReq {
+                    page_bytes: None,
                     tables: vec![BatchGetTableKeys {
                         table_id: self.table_id,
                         keys: pending,

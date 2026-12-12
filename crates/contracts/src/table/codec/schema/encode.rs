@@ -96,7 +96,7 @@ macro_rules! write_schema_fields {
     }};
 }
 
-impl Writer<'_> {
+impl<B: super::super::batch::WireSink> Writer<'_, B> {
     pub(crate) fn write_map_entries(
         &mut self,
         map: &BTreeMap<String, AttributeValue>,
@@ -205,7 +205,9 @@ impl Writer<'_> {
         self.write_scalar(&k.pk)?;
         self.opt(k.sk.as_ref(), Self::write_scalar)
     }
+}
 
+impl Writer<'_> {
     pub(crate) fn write_key_attr(&mut self, k: &KeyAttribute) -> Result<()> {
         self.str(&k.name)?;
         self.u8(match k.kind {

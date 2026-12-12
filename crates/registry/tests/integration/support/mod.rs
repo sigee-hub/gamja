@@ -431,6 +431,7 @@ pub fn ctl(t: &PlatformTableClient) -> (u64, u64) {
     let resp = t
         .tables()
         .batch_get(&contracts::table::BatchGetReq {
+            page_bytes: None,
             tables: vec![contracts::table::BatchGetTableKeys {
                 table_id: tid,
                 keys,

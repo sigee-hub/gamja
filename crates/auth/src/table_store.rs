@@ -300,6 +300,7 @@ impl AuthTable {
             let mut pending = chunk.to_vec();
             for _attempt in 0..=MAX_BATCH_GET_RETRIES {
                 let resp = self.client.tables().batch_get(&BatchGetReq {
+                    page_bytes: None,
                     tables: vec![BatchGetTableKeys {
                         table_id,
                         keys: pending,

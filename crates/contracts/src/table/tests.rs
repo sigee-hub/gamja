@@ -299,6 +299,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             r##"{"table_id":42,"index_name":null,"filter":null,"projection_expr":"#st, #n","expr_attr_names":{"#st":"status","#n":"name"},"consistent_read":false,"segment":1,"total_segments":4,"limit":100,"exclusive_start_key":null}"##,
         )),
         TableRpcRequest::BatchGet(BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![key.clone()],

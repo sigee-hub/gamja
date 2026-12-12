@@ -16,6 +16,7 @@ use crate::{
     expr::CompiledProjection,
     keys,
 };
+use contracts::table::codec::BatchGetBudget;
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
     BatchWriteResp, BatchWriteTableOps, Item, KeySchema, TableId, TableKey, TableSchema,
@@ -23,16 +24,10 @@ use contracts::table::{
 use model::{Error, Result};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     sync::Arc,
 };
 use volume::{AppendedPageBudgetExceeded, Snapshot};
-
-struct BatchDecodeCtx<'a> {
-    slab: &'a dyn contracts::slab::SlabPort,
-    proj: Option<&'a CompiledProjection>,
-    max_item_bytes: usize,
-}
 
 #[derive(Debug)]
 enum BatchRejectReason {
@@ -101,63 +96,6 @@ fn is_ambiguous_batch_error(error: &Error) -> bool {
     matches!(error, Error::OutcomeUnknown(_))
 }
 
-fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
-    if let Some((last, rest)) = entries.split_last() {
-        for &(_, orig_idx) in rest {
-            results[orig_idx] = Some(item.clone());
-        }
-        results[last.1] = Some(item);
-    }
-}
-
-fn prepare_sorted_batch_keys(
-    snap: &Snapshot,
-    entry: &BatchGetTableKeys,
-    key_schema: &KeySchema,
-) -> Result<Vec<(Vec<u8>, usize)>> {
-    let fence = load_split_state_snapshot(snap, entry.table_id)?;
-    let mut keyed = Vec::with_capacity(entry.keys.len());
-    for (idx, key) in entry.keys.iter().enumerate() {
-        validate_key_against_schema(key, key_schema)?;
-        check_split_range(&fence, entry.table_id, &key.pk)?;
-        keyed.push((keys::row_key(entry.table_id, key)?, idx));
-    }
-    keyed.sort_unstable_by(|(a_key, a_idx), (b_key, b_idx)| {
-        a_key.cmp(b_key).then_with(|| a_idx.cmp(b_idx))
-    });
-    Ok(keyed)
-}
-
-fn dedup_sorted_keys(keyed: &[(Vec<u8>, usize)]) -> (Vec<&[u8]>, Vec<std::ops::Range<usize>>) {
-    let mut unique_refs = Vec::with_capacity(keyed.len());
-    let mut spans = Vec::with_capacity(keyed.len());
-    let mut offset = 0usize;
-    for run in keyed.chunk_by(|a, b| a.0 == b.0) {
-        unique_refs.push(run[0].0.as_slice());
-        spans.push(offset..offset + run.len());
-        offset += run.len();
-    }
-    (unique_refs, spans)
-}
-
-fn visit_sorted_batch_chunk(
-    snap: &Snapshot,
-    ctx: &BatchDecodeCtx<'_>,
-    keys: &[&[u8]],
-    spans: &[std::ops::Range<usize>],
-    keyed: &[(Vec<u8>, usize)],
-    results: &mut [Option<Item>],
-) -> Result<()> {
-    visit_sorted_batch_values(snap, keys, |idx, raw| {
-        if let Some(item) =
-            decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)?
-        {
-            store_projected_item(item, &keyed[spans[idx].clone()], results);
-        }
-        Ok(())
-    })
-}
-
 fn visit_sorted_batch_values(
     snap: &Snapshot,
     keys: &[&[u8]],
@@ -208,19 +146,63 @@ fn resolve_batch_op<'a>(
 
 impl TableEngine {
     pub(crate) fn batch_get_impl(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.batch_get_bounded(req, usize::MAX)
+    }
+
+    pub(crate) fn batch_get_bounded(
+        &self,
+        req: &BatchGetReq,
+        limit: usize,
+    ) -> Result<BatchGetResp> {
         req.validate()?;
+        let mut fenced = BTreeSet::new();
         for entry in &req.tables {
-            if entry.consistent_read {
+            if entry.consistent_read && fenced.insert(entry.table_id) {
                 self.bridge.read_fence(entry.table_id, None)?;
             }
         }
         let snap = self.store.snapshot()?;
-        let mut tables = Vec::with_capacity(req.tables.len());
+        let mut schemas = BTreeMap::new();
         for entry in &req.tables {
-            let schema = self.point_read_schema(&snap, entry.table_id)?;
-            tables.push(self.with_table_io_class(&schema, || {
-                self.load_batch_get_table(&snap, entry, &schema)
-            })?);
+            if let Entry::Vacant(slot) = schemas.entry(entry.table_id) {
+                slot.insert(self.point_read_schema(&snap, entry.table_id)?);
+            }
+        }
+        let max_item_bytes = schemas
+            .values()
+            .map(TableSchema::max_item_bytes)
+            .max()
+            .ok_or(Error::NotFound)?;
+        let mut budget = BatchGetBudget::new(req, max_item_bytes, limit)?;
+        let mut tables: Vec<BatchGetTableItems> = Vec::with_capacity(req.tables.len());
+        // Routed requests use one table entry per occurrence. Reuse an
+        // admitted slot only for the identical projection and consistency.
+        let mut slots: HashMap<&BatchGetTableKeys, (usize, usize)> = HashMap::new();
+        for entry in &req.tables {
+            if !budget.stopped()
+                && let Some(&(index, bytes)) = slots.get(entry)
+            {
+                if budget.admit(bytes)? {
+                    tables.push(tables[index].clone());
+                } else {
+                    tables.push(BatchGetTableItems {
+                        table_id: entry.table_id,
+                        items: Vec::new(),
+                        unprocessed_keys: entry.keys.clone(),
+                    });
+                }
+                continue;
+            }
+            let schema = schemas.get(&entry.table_id).ok_or(Error::NotFound)?;
+            let before = budget.used_item_bytes();
+            let result = self.with_table_io_class(schema, || {
+                self.load_batch_get_table(&snap, entry, schema, &mut budget)
+            })?;
+            if entry.keys.len() == 1 && !budget.stopped() {
+                let bytes = budget.used_item_bytes() - before;
+                slots.insert(entry, (tables.len(), bytes));
+            }
+            tables.push(result);
         }
         Ok(BatchGetResp { tables })
     }
@@ -230,42 +212,87 @@ impl TableEngine {
         snap: &Snapshot,
         entry: &BatchGetTableKeys,
         schema: &TableSchema,
+        budget: &mut BatchGetBudget,
     ) -> Result<BatchGetTableItems> {
         let proj = entry
             .projection_expr
             .as_deref()
             .map(|p| CompiledProjection::compile(p, &entry.expr_attr_names))
             .transpose()?;
-        let items = if entry.keys.is_empty() {
-            Vec::new()
-        } else {
-            let decode_ctx = BatchDecodeCtx {
-                slab: self.slab_port().as_ref(),
-                proj: proj.as_ref(),
-                max_item_bytes: schema.max_item_bytes(),
-            };
-            let keyed = prepare_sorted_batch_keys(snap, entry, &schema.key_schema)?;
-            let (unique_refs, spans) = dedup_sorted_keys(&keyed);
-            let mut results = vec![None; entry.keys.len()];
-            let chunk_cap = volume::tree::MAX_INLINE_LOOKUPS;
-            for (chunk_idx, key_chunk) in unique_refs.chunks(chunk_cap).enumerate() {
-                let offset = chunk_idx * chunk_cap;
-                visit_sorted_batch_chunk(
-                    snap,
-                    &decode_ctx,
-                    key_chunk,
-                    &spans[offset..offset + key_chunk.len()],
-                    &keyed,
-                    &mut results,
-                )?;
+        let fence = load_split_state_snapshot(snap, entry.table_id)?;
+        let mut rows = Vec::with_capacity(entry.keys.len());
+        for key in &entry.keys {
+            validate_key_against_schema(key, &schema.key_schema)?;
+            check_split_range(&fence, entry.table_id, &key.pk)?;
+            rows.push(keys::row_key(entry.table_id, key)?);
+        }
+        let slab = self.slab_port();
+        let mut items: Vec<Item> = Vec::new();
+        // Keep only indices into admitted output. Read increasing runs in request
+        // order so a later key can never displace an earlier occurrence.
+        let mut seen: BTreeMap<&[u8], Option<(usize, usize)>> = BTreeMap::new();
+        let mut pos = 0;
+        while pos < rows.len() && !budget.stopped() {
+            if let Some(prior) = seen.get(rows[pos].as_slice()) {
+                if !budget.admit(prior.map_or(0, |(_, bytes)| bytes))? {
+                    break;
+                }
+                if let Some((idx, _)) = prior {
+                    items.push(items[*idx].clone());
+                }
+                pos += 1;
+                continue;
             }
-            results.into_iter().flatten().collect()
-        };
+            let mut run = Vec::new();
+            for row in rows[pos..].iter().take(volume::tree::MAX_INLINE_LOOKUPS) {
+                if run.last().is_some_and(|prev| *prev >= row.as_slice())
+                    || seen.contains_key(row.as_slice())
+                {
+                    break;
+                }
+                run.push(row.as_slice());
+                seen.insert(row, None);
+            }
+            let start = pos;
+            visit_sorted_batch_values(snap, &run, |offset, raw| {
+                if budget.stopped() {
+                    return Ok(());
+                }
+                while pos < start + offset {
+                    budget.admit(0)?;
+                    pos += 1;
+                }
+                let item = decode_and_project_row(
+                    snap,
+                    slab.as_ref(),
+                    raw,
+                    proj.as_ref(),
+                    schema.max_item_bytes(),
+                )?;
+                let bytes = item
+                    .as_ref()
+                    .map(BatchGetBudget::item_bytes)
+                    .transpose()?
+                    .unwrap_or_default();
+                if budget.admit(bytes)? {
+                    if let Some(item) = item {
+                        seen.insert(run[offset], Some((items.len(), bytes)));
+                        items.push(item);
+                    }
+                    pos += 1;
+                }
+                Ok(())
+            })?;
+            while !budget.stopped() && pos < start + run.len() {
+                budget.admit(0)?;
+                pos += 1;
+            }
+        }
         self.record_read(entry.table_id);
         Ok(BatchGetTableItems {
             table_id: entry.table_id,
             items,
-            unprocessed_keys: Vec::new(),
+            unprocessed_keys: entry.keys[pos..].to_vec(),
         })
     }
 

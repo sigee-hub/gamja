@@ -77,6 +77,7 @@ pub(super) fn read_stripes(
 ) -> model::Result<[(u64, u64); QUOTA_STRIPES]> {
     let keys: Vec<TableKey> = (0..QUOTA_STRIPES).map(quota_stripe_key).collect();
     let resp = tables.client.tables().batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: uploads_id,
             keys,

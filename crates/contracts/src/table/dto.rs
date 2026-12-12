@@ -98,7 +98,7 @@ impl TransactId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BatchGetTableKeys {
     pub table_id: TableId,
     pub keys: Vec<TableKey>,
@@ -109,11 +109,17 @@ pub struct BatchGetTableKeys {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchGetReq {
+    /// A router's reserved child frame, including headers and deferred keys.
+    /// A child may yield its entire suffix to request more credit from the parent.
+    pub page_bytes: Option<u32>,
     pub tables: Vec<BatchGetTableKeys>,
 }
 
 impl BatchGetReq {
     pub fn validate(&self) -> Result<()> {
+        if self.tables.len() > MAX_BATCH_GET_ITEMS {
+            return Err(Error::InvalidArgument("too many batch get tables".into()));
+        }
         let mut total = 0usize;
         for entry in &self.tables {
             entry.table_id.validate()?;
@@ -142,6 +148,7 @@ impl BatchGetReq {
 pub struct BatchGetTableItems {
     pub table_id: TableId,
     pub items: Vec<Item>,
+    /// Remaining request suffix. Retry with the original projection and consistency.
     pub unprocessed_keys: Vec<TableKey>,
 }
 

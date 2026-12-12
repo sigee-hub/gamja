@@ -1,6 +1,6 @@
 //! DynamoDB JSON 1.0 `X-Amz-Target` request mapper and operation dispatcher.
 
-mod batch;
+pub(crate) mod batch;
 mod item;
 mod scan;
 mod specs;

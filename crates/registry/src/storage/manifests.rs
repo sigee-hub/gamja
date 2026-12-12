@@ -78,6 +78,7 @@ pub(crate) fn batch_get_manifests(
         let mut pending = chunk.to_vec();
         for _attempt in 0..=MAX_BATCH_GET_RETRIES {
             let request = BatchGetReq {
+                page_bytes: None,
                 tables: vec![BatchGetTableKeys {
                     table_id: tid,
                     keys: pending,

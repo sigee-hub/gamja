@@ -82,6 +82,7 @@ pub(super) fn read_quota_stripes(tables: &S3Tables) -> model::Result<[(u64, u64)
         .map(|s| multipart_key(&quota_stripe_pk(s), QUOTA_SK))
         .collect();
     let resp = tables.client.tables().batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tables.multipart,
             keys,

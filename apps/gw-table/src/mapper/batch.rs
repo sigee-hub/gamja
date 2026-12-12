@@ -9,29 +9,44 @@ use crate::{
     },
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
-use contracts::table::is_partition_moved_error;
+use contracts::table::batch_read;
 use contracts::table::{
-    BatchGetReq, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteTableOps, PartitionId, TableId, TableKey, TablePort, TableSchema,
+    BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, PartitionId,
+    TableId, TableKey, TablePort, TableSchema,
 };
 use serde_json::{Map, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-struct BatchGetTask {
-    table_id: TableId,
-    port: Arc<dyn TablePort>,
-    entry: BatchGetTableKeys,
-}
+pub(crate) struct ReadRoutes<'a>(pub(crate) &'a dyn PartitionExecutor);
 
-enum BatchGetAttempt {
-    Ready(Vec<BatchGetTableItems>),
-    Moved {
-        table_id: TableId,
-        entry: BatchGetTableKeys,
-    },
+impl batch_read::BatchRoute for ReadRoutes<'_> {
+    type Target = (TableId, Option<PartitionId>);
+    type Failure = DynamoError;
+    fn error(error: model::Error) -> DynamoError {
+        DynamoErrorMapper::from_model_error(error)
+    }
+    fn target(&self, table: TableId, key: &TableKey) -> Result<Self::Target, DynamoError> {
+        let dir = self.0.directory(table)?;
+        let pid = if dir.partitions.len() <= 1 {
+            dir.partitions.first().map(|p| p.id)
+        } else {
+            Some(
+                self.0
+                    .route_key(table, &key.encode_partition_key().map_err(Self::error)?)?
+                    .id,
+            )
+        };
+        Ok((table, pid))
+    }
+    fn port(&self, (table, pid): Self::Target) -> Result<Arc<dyn TablePort>, DynamoError> {
+        match pid {
+            Some(id) => self.0.port_for_partition(table, id),
+            None => self.0.primary_port(),
+        }
+    }
+    fn refresh(&self, table: TableId) -> Result<(), DynamoError> {
+        self.0.refresh_directory(table).map(drop)
+    }
 }
 
 struct BatchWriteTask {
@@ -45,14 +60,21 @@ pub(super) fn handle_batch_get(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    batch_get_with_limit(body, executor, admission, 16 * 1024 * 1024)
+}
+
+fn batch_get_with_limit(
+    body: &Value,
+    executor: &dyn PartitionExecutor,
+    admission: &TableAdmissionController,
+    limit: usize,
+) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "BatchGetItem")?;
     let req_items = obj
         .get("RequestItems")
         .and_then(Value::as_object)
         .ok_or_else(|| DynamoError::validation("BatchGetItem requires RequestItems"))?;
 
-    let mut schemas: BTreeMap<TableId, Arc<TableSchema>> = BTreeMap::new();
-    let mut id_to_name: BTreeMap<TableId, String> = BTreeMap::new();
     let mut tables = Vec::with_capacity(req_items.len());
 
     for (table_name, entry_val) in req_items {
@@ -78,8 +100,7 @@ pub(super) fn handle_batch_get(
             .map(|k| decode_key(k, &schema.key_schema))
             .collect::<Result<Vec<_>, _>>()?;
         let table_id = schema.id;
-        id_to_name.insert(table_id, table_name.clone());
-        schemas.insert(table_id, schema);
+
         tables.push(BatchGetTableKeys {
             table_id,
             keys,
@@ -89,176 +110,117 @@ pub(super) fn handle_batch_get(
         });
     }
 
-    let req = BatchGetReq { tables };
+    let req = BatchGetReq {
+        page_bytes: None,
+        tables,
+    };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
 
-    let mut responses_by_table: BTreeMap<TableId, Vec<Value>> =
-        id_to_name.keys().map(|&tid| (tid, Vec::new())).collect();
-    let mut unprocessed_by_table: BTreeMap<TableId, Vec<TableKey>> = BTreeMap::new();
+    encode_batch_get(req_items, &req, executor, limit)
+}
 
-    let mut tasks = Vec::new();
-    for entry in req.tables {
-        tasks.extend(build_batch_get_tasks(entry, executor)?);
-    }
-
-    let task_results = execute_batch_get_tasks(tasks, executor)?;
-
-    for table_items in task_results {
-        let items_out = responses_by_table.entry(table_items.table_id).or_default();
-        for item in &table_items.items {
-            items_out.push(Value::Object(encode_item(item)?));
+fn json_size(value: &Value) -> Result<usize, DynamoError> {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
         }
-        if !table_items.unprocessed_keys.is_empty() {
-            unprocessed_by_table
-                .entry(table_items.table_id)
-                .or_default()
-                .extend(table_items.unprocessed_keys);
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)
+        .map_err(|e| DynamoError::new(DynamoErrorCode::InternalServerError, e.to_string()))?;
+    Ok(size.0)
+}
 
-    let mut responses: Map<String, Value> = Map::new();
-    for (tid, items) in responses_by_table {
-        if let Some(name) = id_to_name.get(&tid) {
-            responses.insert(name.clone(), Value::Array(items));
-        }
-    }
-
-    let mut unprocessed: Map<String, Value> = Map::new();
-    for (tid, keys) in unprocessed_by_table {
-        if !keys.is_empty()
-            && let (Some(name), Some(schema)) = (id_to_name.get(&tid), schemas.get(&tid))
+// Charge the exact compact JSON spelling of each continuation, including
+// escaped table names and all read options. Keys disappear from the front.
+fn continuation_sizes(entries: &Map<String, Value>) -> Result<Vec<usize>, DynamoError> {
+    let mut sizes = Vec::new();
+    let mut suffix = 0;
+    for (name, entry) in entries.iter().rev() {
+        let mut options = entry.clone();
+        let keys = options["Keys"].take();
+        options["Keys"] = Value::Array(Vec::new());
+        let mut extra =
+            json_size(&serde_json::json!({(name):options}))? - 2 + usize::from(suffix > 0);
+        for key in keys
+            .as_array()
+            .ok_or_else(|| DynamoError::validation("invalid BatchGet keys"))?
+            .iter()
+            .rev()
         {
-            let unp: Vec<Value> = keys
-                .iter()
-                .map(|k| Value::Object(encode_key(k, &schema.key_schema)))
-                .collect();
-            unprocessed.insert(name.clone(), serde_json::json!({ "Keys": unp }));
+            sizes.push(suffix);
+            suffix += extra + json_size(key)?;
+            extra = 1; // comma between adjacent keys
         }
     }
-
-    Ok(serde_json::json!({
-        "Responses": Value::Object(responses),
-        "UnprocessedKeys": Value::Object(unprocessed),
-    }))
+    sizes.push(suffix);
+    Ok(sizes)
 }
 
-fn build_batch_get_tasks(
-    entry: BatchGetTableKeys,
+fn encode_batch_get(
+    entries: &Map<String, Value>,
+    req: &BatchGetReq,
     executor: &dyn PartitionExecutor,
-) -> Result<Vec<BatchGetTask>, DynamoError> {
-    if entry.keys.is_empty() {
-        return Ok(Vec::new());
+    limit: usize,
+) -> Result<Value, DynamoError> {
+    let names: Vec<_> = entries.keys().collect();
+    let responses: Map<_, _> = names
+        .iter()
+        .map(|name| ((*name).clone(), Value::Array(Vec::new())))
+        .collect();
+    let mut result = serde_json::json!({"Responses":responses,"UnprocessedKeys":{}});
+    let mut used = json_size(&result)?;
+    let mut suffix = continuation_sizes(entries)?;
+    let size_error = || DynamoError::validation("BatchGet response exceeds JSON size limit");
+    if used + suffix.pop().unwrap_or_default() > limit {
+        return Err(size_error());
     }
-    let dir = executor.directory(entry.table_id)?;
-    if dir.partitions.len() <= 1 {
-        let port = match dir.partitions.first() {
-            Some(p) => executor.port_for_partition(entry.table_id, p.id)?,
-            None => executor.primary_port()?,
-        };
-        return Ok(vec![BatchGetTask {
-            table_id: entry.table_id,
-            port,
-            entry,
-        }]);
-    }
-
-    let mut by_partition: BTreeMap<PartitionId, Vec<TableKey>> = BTreeMap::new();
-    for key in entry.keys {
-        let pk_bytes = key
-            .encode_partition_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
-        let range = executor.route_key(entry.table_id, &pk_bytes)?;
-        by_partition.entry(range.id).or_default().push(key);
-    }
-
-    let total_parts = by_partition.len();
-    let mut projection_expr = entry.projection_expr;
-    let mut expr_attr_names = entry.expr_attr_names;
-    let mut tasks = Vec::with_capacity(total_parts);
-    for (idx, (pid, keys)) in by_partition.into_iter().enumerate() {
-        let port = executor.port_for_partition(entry.table_id, pid)?;
-        let is_last = idx + 1 == total_parts;
-        tasks.push(BatchGetTask {
-            table_id: entry.table_id,
-            port,
-            entry: BatchGetTableKeys {
-                table_id: entry.table_id,
-                keys,
-                consistent_read: entry.consistent_read,
-                projection_expr: if is_last {
-                    projection_expr.take()
-                } else {
-                    projection_expr.clone()
-                },
-                expr_attr_names: if is_last {
-                    std::mem::take(&mut expr_attr_names)
-                } else {
-                    expr_attr_names.clone()
-                },
-            },
-        });
-    }
-    Ok(tasks)
-}
-
-fn execute_batch_get_tasks(
-    tasks: Vec<BatchGetTask>,
-    executor: &dyn PartitionExecutor,
-) -> Result<Vec<BatchGetTableItems>, DynamoError> {
-    let attempts = fan_out_pool(tasks, "batch_get worker panicked", run_batch_get_once)?;
-    let mut ready = Vec::new();
-    let mut moved = Vec::new();
-    for attempt in attempts {
-        match attempt {
-            BatchGetAttempt::Ready(tables) => ready.extend(tables),
-            BatchGetAttempt::Moved { table_id, entry } => moved.push((table_id, entry)),
+    let mut accepted = false;
+    let mut count = batch_read::visit(
+        req,
+        contracts::table::MAX_ITEM_BYTES,
+        limit,
+        &ReadRoutes(executor),
+        |table, item| {
+            let deferred = suffix.pop().ok_or_else(size_error)?;
+            let Some(item) = item else { return Ok(true) };
+            let row = Value::Object(encode_item(&item)?);
+            let rows = result["Responses"][names[table]]
+                .as_array_mut()
+                .ok_or_else(size_error)?;
+            let cost = json_size(&row)? + usize::from(!rows.is_empty());
+            if used + cost + deferred > limit {
+                if !accepted {
+                    return Err(size_error());
+                }
+                return Ok(false);
+            }
+            used += cost;
+            rows.push(row);
+            accepted = true;
+            Ok(true)
+        },
+    )?
+    .processed;
+    for ((name, entry), table) in entries.iter().zip(&req.tables) {
+        let processed = count.min(table.keys.len());
+        count -= processed;
+        if processed < table.keys.len() {
+            let mut retry = entry.clone();
+            retry["Keys"]
+                .as_array_mut()
+                .ok_or_else(size_error)?
+                .drain(..processed);
+            result["UnprocessedKeys"][name] = retry;
         }
     }
-    if moved.is_empty() {
-        return Ok(ready);
-    }
-
-    let mut refreshed = BTreeSet::new();
-    for &(table_id, _) in &moved {
-        if refreshed.insert(table_id) {
-            let _ = executor.refresh_directory(table_id)?;
-        }
-    }
-    let mut retry_tasks = Vec::new();
-    for (_, entry) in moved {
-        retry_tasks.extend(build_batch_get_tasks(entry, executor)?);
-    }
-    let retried = fan_out_pool(retry_tasks, "batch_get retry worker panicked", |task| {
-        let req = BatchGetReq {
-            tables: vec![task.entry],
-        };
-        task.port
-            .batch_get(&req)
-            .map(|r| r.tables)
-            .map_err(DynamoErrorMapper::from_model_error)
-    })?;
-    ready.extend(retried.into_iter().flatten());
-    Ok(ready)
-}
-
-fn run_batch_get_once(task: BatchGetTask) -> Result<BatchGetAttempt, DynamoError> {
-    let sub_req = BatchGetReq {
-        tables: vec![task.entry],
-    };
-    match task.port.batch_get(&sub_req) {
-        Ok(resp) => Ok(BatchGetAttempt::Ready(resp.tables)),
-        Err(err) if is_partition_moved_error(&err) => {
-            let Some(entry) = sub_req.tables.into_iter().next() else {
-                return Ok(BatchGetAttempt::Ready(Vec::new()));
-            };
-            Ok(BatchGetAttempt::Moved {
-                table_id: task.table_id,
-                entry,
-            })
-        }
-        Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
-    }
+    Ok(result)
 }
 
 struct DecodedBatchWrite {
@@ -560,6 +522,9 @@ fn encode_unprocessed_writes(
 }
 
 #[cfg(test)]
+mod batch_get_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{
@@ -725,16 +690,16 @@ mod tests {
                     port.get_calls.load(Ordering::Relaxed),
                     port.bg_calls.load(Ordering::Relaxed)
                 ),
-                (0, 1)
+                (0, if pid == PartitionId(1) { 2 } else { 1 })
             );
         }
         assert_eq!(
             pk_set(&r["Responses"]["batch_tbl"]),
-            BTreeSet::from(["alpha".into(), "zeta".into()])
+            BTreeSet::from(["alpha".into()])
         );
         assert_eq!(
             pk_set(&r["UnprocessedKeys"]["batch_tbl"]["Keys"]),
-            BTreeSet::from(["beta".into(), "omega".into()])
+            BTreeSet::from(["beta".into(), "zeta".into(), "omega".into()])
         );
 
         // 2. Parallel BatchWrite + unprocessed aggregation.

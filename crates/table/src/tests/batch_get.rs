@@ -64,6 +64,7 @@ fn batch_get_unflushed_wal_puts_overwrites_tombstones_duplicates_missing_and_pro
     ];
 
     let full_resp = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: keys_req.clone(),
@@ -83,6 +84,7 @@ fn batch_get_unflushed_wal_puts_overwrites_tombstones_duplicates_missing_and_pro
     assert_eq!(full_resp.tables[0].items, expected_full);
 
     let proj_resp = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: keys_req.clone(),
@@ -118,6 +120,7 @@ fn batch_get_unflushed_wal_puts_overwrites_tombstones_duplicates_missing_and_pro
     // Flush overlay and verify exact parity against B+Tree state.
     store.flush_delta_overlay()?;
     let post_flush = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: keys_req,
@@ -174,6 +177,7 @@ fn batch_get_handles_inline_flushed_medium_and_chunked_extent_rows() -> Result<(
 
     // Unflushed overlay pass.
     let pre_flush = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: req_keys.clone(),
@@ -187,6 +191,7 @@ fn batch_get_handles_inline_flushed_medium_and_chunked_extent_rows() -> Result<(
     // Flushed B+Tree pass (medium row is Value::External > 256B, chunked row is 49B inline + /blob/).
     store.flush_delta_overlay()?;
     let post_flush = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: req_keys.clone(),
@@ -199,6 +204,7 @@ fn batch_get_handles_inline_flushed_medium_and_chunked_extent_rows() -> Result<(
 
     // Projection over mixed inline + medium overflow + chunked rows.
     let proj = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: req_keys,
@@ -237,6 +243,7 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
 
     // Valid in-range batch with duplicates works.
     let ok_resp = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: vec![tkey("b", Some(2)), tkey("a", Some(1)), tkey("b", Some(2))],
@@ -258,6 +265,7 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
     // Out-of-split-range key anywhere in the batch fails with Conflict.
     assert!(matches!(
         engine.batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![tkey("a", Some(1)), tkey("z", Some(9))],
@@ -272,6 +280,7 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
     // Missing sort key when table requires one fails with InvalidArgument.
     assert!(matches!(
         engine.batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![tkey("a", Some(1)), tkey("b", None)],
@@ -289,6 +298,7 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
     ))?;
     assert!(matches!(
         engine.batch_get(&BatchGetReq {
+            page_bytes: None,
             tables: vec![BatchGetTableKeys {
                 table_id: tid,
                 keys: vec![tkey("a", Some(1))],
@@ -331,6 +341,7 @@ fn batch_get_chunks_above_volume_inline_lookup_limit() -> Result<()> {
     assert_eq!(keys_req.len(), MAX_BATCH_GET_ITEMS);
 
     let resp = engine.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: tid,
             keys: keys_req,
@@ -356,5 +367,140 @@ fn batch_get_chunks_above_volume_inline_lookup_limit() -> Result<()> {
         resp.tables[0].items[89].get("pk"),
         Some(&AttributeValue::S("p-009".into()))
     );
+    Ok(())
+}
+
+fn framed_size(resp: contracts::table::BatchGetResp) -> Result<usize> {
+    use contracts::table::{TableRpcResponse, encode_rpc_response};
+    Ok(encode_rpc_response(&TableRpcResponse::BatchGet(resp))?.len())
+}
+
+fn requested(table_id: TableId, names: &[&str]) -> BatchGetTableKeys {
+    BatchGetTableKeys {
+        table_id,
+        keys: names.iter().map(|name| tkey(name, Some(1))).collect(),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn batch_get_exact_frame_projection_and_irreducible_size() -> Result<()> {
+    let (_dir, _store, engine) = temp_engine("bg-exact.img")?;
+    let tid = TableId(903);
+    engine.create_table(&simple_schema(tid, "quartz-observations", "pk", true))?;
+    put(
+        &engine,
+        tid,
+        row_item("opal", 1, "custom", Some(vec![9; 32768])),
+    )?;
+    let mut req = BatchGetReq {
+        page_bytes: None,
+        tables: vec![requested(tid, &["absent", "opal", "opal"])],
+    };
+    let full = engine.batch_get(&req)?;
+    let exact = framed_size(full.clone())?;
+    assert_eq!(engine.batch_get_bounded(&req, exact)?, full);
+    let partial = engine.batch_get_bounded(&req, exact - 1)?;
+    assert_eq!(partial.tables[0].items, full.tables[0].items[..1]);
+    assert_eq!(partial.tables[0].unprocessed_keys, req.tables[0].keys[2..]);
+    let with_suffix = framed_size(partial)?;
+    assert_eq!(
+        framed_size(engine.batch_get_bounded(&req, with_suffix)?)?,
+        with_suffix
+    );
+    for cap in [1, with_suffix - 1] {
+        assert!(
+            matches!(engine.batch_get_bounded(&req,cap),Err(Error::InvalidArgument(msg)) if msg.contains("size limit"))
+        );
+    }
+    put(&engine, tid, row_item("small", 1, "control", None))?;
+    let oversized = BatchGetReq {
+        page_bytes: None,
+        tables: vec![requested(tid, &["small", "opal"])],
+    };
+    assert!(
+        matches!(engine.batch_get_bounded(&oversized, 512), Err(Error::InvalidArgument(msg)) if msg.contains("size limit"))
+    );
+    req.tables[0].projection_expr = Some("tag".into());
+    let projected = engine.batch_get_bounded(&req, 512)?;
+    assert_eq!(projected.tables[0].items.len(), 2);
+    assert!(
+        projected.tables[0]
+            .items
+            .iter()
+            .all(|row| row.len() == 1 && row.contains_key("tag"))
+    );
+    assert!(projected.tables[0].unprocessed_keys.is_empty());
+    Ok(())
+}
+
+#[test]
+fn batch_get_peak_frame_and_ordered_suffix_retries() -> Result<()> {
+    let (_dir, _store, engine) = temp_engine("bg-peak.img")?;
+    let a = TableId(904);
+    let b = TableId(905);
+    for (tid, name) in [(a, "indigo-spectrum"), (b, "copper-spectrum")] {
+        engine.create_table(&simple_schema(tid, name, "pk", true))?;
+        for key in ["zed", "alpha"] {
+            put(&engine, tid, row_item(key, 1, name, Some(vec![53; 65536])))?;
+        }
+    }
+    const CAP: usize = 136 * 1024;
+    for n in [1, 2, 10, 50, 97] {
+        let mut names = vec!["zed"; n];
+        names.insert(1, "absent");
+        names.insert(1, "alpha");
+        let mut req = BatchGetReq {
+            page_bytes: None,
+            tables: vec![requested(a, &names), requested(b, &["alpha"])],
+        };
+        let mut actual = Vec::new();
+        let mut peak = 0;
+        let mut peak_payload = 0;
+        let mut pages = 0;
+        loop {
+            let resp = engine.batch_get_bounded(&req, CAP)?;
+            let mut deferred = false;
+            let mut payload = 0;
+            for (entry, table) in req.tables.iter_mut().zip(&resp.tables) {
+                assert_eq!(entry.table_id, table.table_id);
+                assert!(entry.keys.ends_with(&table.unprocessed_keys));
+                if deferred {
+                    assert_eq!(table.unprocessed_keys, entry.keys);
+                    assert!(table.items.is_empty());
+                }
+                entry.keys.clone_from(&table.unprocessed_keys);
+                deferred |= !entry.keys.is_empty();
+                for row in &table.items {
+                    actual.push((table.table_id, row["pk"].clone()));
+                    let AttributeValue::B(bytes) = &row["blob"] else {
+                        panic!("missing binary")
+                    };
+                    payload += bytes.len();
+                }
+            }
+            peak_payload = peak_payload.max(payload);
+            peak = peak.max(framed_size(resp)?);
+            pages += 1;
+            assert!(pages <= MAX_BATCH_GET_ITEMS);
+            if !deferred {
+                break;
+            }
+        }
+        let expected: Vec<_> = names
+            .iter()
+            .filter(|&&k| k != "absent")
+            .map(|&k| (a, AttributeValue::S(k.into())))
+            .chain([(b, AttributeValue::S("alpha".into()))])
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(peak_payload, 2 * 65536);
+        assert!(peak <= CAP);
+        eprintln!(
+            "duplicates={n} pages={pages} peak_payload={peak_payload} peak_frame={peak} cap={CAP}"
+        );
+    }
     Ok(())
 }

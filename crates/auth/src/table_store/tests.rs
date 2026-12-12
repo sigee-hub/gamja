@@ -329,6 +329,7 @@ fn load_batch_retries_unprocessed_keys_and_fails_closed_when_exhausted() -> Resu
                 for t in &req.tables {
                     let split = t.keys.len() / 2;
                     let sub_req = BatchGetReq {
+                        page_bytes: None,
                         tables: vec![BatchGetTableKeys {
                             table_id: t.table_id,
                             keys: t.keys[..split].to_vec(),

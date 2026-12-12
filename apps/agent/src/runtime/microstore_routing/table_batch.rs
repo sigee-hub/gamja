@@ -17,7 +17,30 @@ use transport::table_2pc::{
     ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
 };
 
-type ShardGetGroup = (Arc<TableRuntime>, Vec<(usize, BatchGetTableKeys)>);
+#[derive(Default)]
+struct ShardReads {
+    by_table: BTreeMap<TableId, u32>,
+    ports: BTreeMap<u32, Arc<dyn TablePort>>,
+}
+
+impl batch_read::BatchRoute for ShardReads {
+    type Target = u32;
+    type Failure = Error;
+    fn error(error: Error) -> Error {
+        error
+    }
+    fn target(&self, table: TableId, _: &TableKey) -> Result<u32> {
+        self.by_table.get(&table).copied().ok_or(Error::NotFound)
+    }
+    fn port(&self, id: u32) -> Result<Arc<dyn TablePort>> {
+        self.ports.get(&id).cloned().ok_or(Error::NotFound)
+    }
+    fn refresh(&self, _: TableId) -> Result<()> {
+        // The upstream directory owner must re-route partition moves.
+        Err(Error::Conflict(PARTITION_OUT_OF_SPLIT_RANGE.into()))
+    }
+}
+
 type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 
 struct MicroStoreTx2pcResolver<'a>(&'a MicroStoreTableRouter);
@@ -69,40 +92,29 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
 impl MicroStoreTableRouter {
     pub(super) fn batch_get_sharded(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
-        let mut by_shard: BTreeMap<u32, ShardGetGroup> = BTreeMap::new();
-        for (idx, entry) in req.tables.iter().enumerate() {
+        let mut routes = ShardReads::default();
+        for entry in &req.tables {
+            if routes.by_table.contains_key(&entry.table_id) {
+                continue;
+            }
             let shard = self.shard_for_table(entry.table_id)?;
-            let eng = self.resolve_shard_engine(&shard)?;
-            by_shard
-                .entry(shard.shard_id)
-                .or_insert_with(|| (eng, Vec::new()))
-                .1
-                .push((idx, entry.clone()));
+            routes.by_table.insert(entry.table_id, shard.shard_id);
+            if let std::collections::btree_map::Entry::Vacant(port) =
+                routes.ports.entry(shard.shard_id)
+            {
+                port.insert(self.table_port_for_runtime(self.resolve_shard_engine(&shard)?));
+            }
         }
-        if by_shard.len() == 1
-            && let Some((eng, _)) = by_shard.values().next()
+        if routes.ports.len() == 1
+            && let Some(port) = routes.ports.values().next()
         {
-            return self.table_port_for_runtime(Arc::clone(eng)).batch_get(req);
+            return port.batch_get(req);
         }
-        let mut ordered: Vec<Option<BatchGetTableItems>> = vec![None; req.tables.len()];
-        for (_, (eng, entries)) in by_shard {
-            let indices: Vec<usize> = entries.iter().map(|(i, _)| *i).collect();
-            let sub_req = BatchGetReq {
-                tables: entries.into_iter().map(|(_, t)| t).collect(),
-            };
-            let sub_resp = self.table_port_for_runtime(eng).batch_get(&sub_req)?;
-            if sub_resp.tables.len() != indices.len() {
-                return Err(Error::backend_message(
-                    "shard batch_get response length mismatch",
-                ));
-            }
-            for (orig_idx, item) in indices.into_iter().zip(sub_resp.tables) {
-                ordered[orig_idx] = Some(item);
-            }
+        let mut max_item_bytes = MAX_ITEM_BYTES;
+        for table in routes.by_table.keys() {
+            max_item_bytes = max_item_bytes.max(self.get_table_schema(*table)?.max_item_bytes());
         }
-        Ok(BatchGetResp {
-            tables: ordered.into_iter().flatten().collect(),
-        })
+        batch_read::collect(req, max_item_bytes, &routes).map(|(reply, _)| reply)
     }
 
     pub(super) fn batch_write_sharded(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {

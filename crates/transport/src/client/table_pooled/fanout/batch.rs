@@ -5,9 +5,9 @@
 use super::dispatch_fanout;
 use crate::client::{TableClient, table_pooled::PooledTableClient};
 use contracts::table::{
-    BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, BatchWriteTableOps, PartitionDirectorySnapshot, PartitionId, TableId, TableKey,
-    TablePort, is_partition_moved_error,
+    BatchGetReq, BatchGetResp, BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps,
+    PartitionDirectorySnapshot, PartitionId, TableId, TableKey, TablePort, batch_read,
+    is_partition_moved_error,
 };
 use model::Result;
 use std::{collections::BTreeMap, sync::Arc};
@@ -30,18 +30,34 @@ fn group_and_resolve<V: Clone, Req>(
         .collect()
 }
 
-fn empty_batch_get(table_id: TableId) -> BatchGetTableItems {
-    BatchGetTableItems {
-        table_id,
-        items: Vec::new(),
-        unprocessed_keys: Vec::new(),
-    }
-}
+impl batch_read::BatchRoute for PooledTableClient {
+    type Target = (TableId, Option<PartitionId>);
+    type Failure = model::Error;
 
-fn extend_batch_get(dst: &mut BatchGetTableItems, tables: Vec<BatchGetTableItems>) {
-    for entry in tables {
-        dst.items.extend(entry.items);
-        dst.unprocessed_keys.extend(entry.unprocessed_keys);
+    fn error(error: model::Error) -> model::Error {
+        error
+    }
+
+    fn target(&self, table: TableId, key: &TableKey) -> Result<Self::Target> {
+        let dir = self.directory_for(table)?;
+        let partition = if dir.partitions.len() <= 1 {
+            None
+        } else {
+            Some(dir.locate(&key.encode_partition_key()?)?.id)
+        };
+        Ok((table, partition))
+    }
+
+    fn port(&self, (table, partition): Self::Target) -> Result<Arc<dyn TablePort>> {
+        let dir = self.directory_for(table)?;
+        Ok(match partition {
+            Some(pid) => self.client_for_partition_id(&dir, pid)?,
+            None => self.single_partition_client(&dir)?,
+        })
+    }
+
+    fn refresh(&self, table: TableId) -> Result<()> {
+        self.refresh_directory(table).map(drop)
     }
 }
 
@@ -95,67 +111,7 @@ impl PooledTableClient {
         &self,
         req: &BatchGetReq,
     ) -> Result<BatchGetResp> {
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for entry in &req.tables {
-            tables.push(if entry.keys.is_empty() {
-                empty_batch_get(entry.table_id)
-            } else {
-                self.batch_get_table(entry, Self::MAX_MOVED_RETRIES)?
-            });
-        }
-        Ok(BatchGetResp { tables })
-    }
-
-    fn batch_get_table(
-        &self,
-        entry: &BatchGetTableKeys,
-        max_retries: usize,
-    ) -> Result<BatchGetTableItems> {
-        let mk_req = |keys| BatchGetReq {
-            tables: vec![BatchGetTableKeys {
-                table_id: entry.table_id,
-                keys,
-                consistent_read: entry.consistent_read,
-                projection_expr: entry.projection_expr.clone(),
-                expr_attr_names: entry.expr_attr_names.clone(),
-            }],
-        };
-        let dir = self.directory_for(entry.table_id)?;
-        let outcomes = Self::with_partition_moved_retry(
-            max_retries,
-            dir,
-            || self.refresh_directory(entry.table_id),
-            |dir, attempt| {
-                let jobs = if dir.partitions.len() <= 1 {
-                    vec![(
-                        self.single_partition_client(dir)?,
-                        mk_req(entry.keys.clone()),
-                    )]
-                } else {
-                    group_and_resolve(
-                        self,
-                        dir,
-                        &entry.keys,
-                        TableKey::encode_partition_key,
-                        mk_req,
-                    )?
-                };
-                self.execute_batch_jobs(entry.table_id, jobs, attempt < max_retries, |c, r| {
-                    c.batch_get(r)
-                })
-            },
-        )?;
-        let mut merged = empty_batch_get(entry.table_id);
-        for (sub_req, res) in outcomes {
-            if let Ok(resp) = res {
-                extend_batch_get(&mut merged, resp.tables);
-            } else {
-                for sub in sub_req.tables {
-                    extend_batch_get(&mut merged, vec![self.batch_get_table(&sub, 0)?]);
-                }
-            }
-        }
-        Ok(merged)
+        batch_read::collect(req, self.max_item_bytes(), self).map(|(reply, _)| reply)
     }
 
     pub(in crate::client::table_pooled) fn execute_batch_write(

@@ -88,13 +88,25 @@ impl TableClient {
             TableRpcRequest::PollCdc(_) => TableWireVersion::V4,
             _ => TableWireVersion::V3,
         };
-        self.send_op_versioned(wire_req, version)
+        let cap = if self.is_platform {
+            MAX_PLATFORM_WIRE_FRAME_BYTES
+        } else {
+            MAX_WIRE_FRAME_BYTES
+        };
+        let response_limit = match req {
+            TableRpcRequest::BatchGet(batch) => batch
+                .page_bytes
+                .map_or(cap, |grant| cap.min(grant as usize)),
+            _ => cap,
+        };
+        self.send_op_versioned(wire_req, version, response_limit)
     }
 
     fn send_op_versioned(
         &self,
         wire_req: &TableRpcRequest,
         version: TableWireVersion,
+        response_limit: usize,
     ) -> Result<TableRpcResponse> {
         let conn = if version == TableWireVersion::V3 {
             self.connection.clone()
@@ -103,15 +115,11 @@ impl TableClient {
         };
         if self.is_platform {
             let payload = encode_platform_rpc_request_versioned(wire_req, version)?;
-            let raw = conn.raw_binary(
-                table_wire::PATH_PLATFORM_RPC,
-                payload,
-                MAX_PLATFORM_WIRE_FRAME_BYTES,
-            )?;
+            let raw = conn.raw_binary(table_wire::PATH_PLATFORM_RPC, payload, response_limit)?;
             decode_platform_rpc_response_versioned(&raw, version)
         } else {
             let payload = encode_rpc_request_versioned(wire_req, version)?;
-            let raw = conn.raw_binary(table_wire::PATH_OP, payload, MAX_WIRE_FRAME_BYTES)?;
+            let raw = conn.raw_binary(table_wire::PATH_OP, payload, response_limit)?;
             decode_rpc_response_versioned(&raw, version)
         }
     }

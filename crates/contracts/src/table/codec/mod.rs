@@ -1,5 +1,7 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
+mod batch;
+pub use batch::BatchGetBudget;
 mod cdc;
 mod hybrid;
 mod input;
@@ -409,8 +411,8 @@ fn decode_framed_with_limits<'a, T>(
     Ok(val)
 }
 
-pub(crate) struct Writer<'a> {
-    pub(crate) buf: &'a mut Vec<u8>,
+pub(crate) struct Writer<'a, B = Vec<u8>> {
+    pub(crate) buf: &'a mut B,
     pub(crate) max_item_bytes: usize,
 }
 
@@ -424,29 +426,31 @@ impl<'a> Writer<'a> {
             max_item_bytes,
         }
     }
+}
 
+impl<B: batch::WireSink> Writer<'_, B> {
     pub(crate) fn u8(&mut self, v: u8) {
-        self.buf.push(v);
+        self.buf.append_wire(&[v]);
     }
 
     pub(crate) fn bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        self.u8(u8::from(v));
     }
 
     pub(crate) fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
     }
 
     pub(crate) fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
     }
 
     pub(crate) fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
     }
 
     pub(crate) fn i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
     }
 
     pub(crate) fn f32(&mut self, v: f32) -> Result<()> {
@@ -455,7 +459,7 @@ impl<'a> Writer<'a> {
                 "non-finite f32 in wire frame".into(),
             ));
         }
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
         Ok(())
     }
 
@@ -465,7 +469,7 @@ impl<'a> Writer<'a> {
                 "non-finite f64 in wire frame".into(),
             ));
         }
-        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.buf.append_wire(&v.to_be_bytes());
         Ok(())
     }
 
@@ -477,7 +481,7 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn bytes(&mut self, b: &[u8]) -> Result<()> {
         self.len_u32(b.len(), "table wire bytes")?;
-        self.buf.extend_from_slice(b);
+        self.buf.append_wire(b);
         Ok(())
     }
 
