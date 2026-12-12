@@ -112,10 +112,12 @@ pub(crate) fn is_resp_prefix(b: u8) -> bool {
 pub(crate) fn find_crlf(
     data: &[u8],
     pos: usize,
+    offset: &mut usize,
 ) -> Result<Option<(usize, usize)>, RespDecodeError> {
     let slice = &data[pos..];
     let limit = slice.len().min(MAX_INLINE_LINE_BYTES + 2);
-    for i in 0..limit {
+    // Offset is relative to this line so length limits still include prior chunks.
+    for i in *offset..limit {
         match slice[i] {
             b'\r' => {
                 if i + 1 < slice.len() {
@@ -135,6 +137,7 @@ pub(crate) fn find_crlf(
                             max: MAX_FRAME_BYTES,
                         });
                     }
+                    *offset = 0;
                     return Ok(Some((pos + i, next_pos)));
                 }
                 if i > MAX_INLINE_LINE_BYTES {
@@ -143,6 +146,7 @@ pub(crate) fn find_crlf(
                         max: MAX_INLINE_LINE_BYTES,
                     });
                 }
+                *offset = i; // Recheck the trailing CR when LF arrives.
                 return Ok(None);
             }
             b'\n' => return Err(RespDecodeError::InvalidCrlf),
@@ -155,6 +159,7 @@ pub(crate) fn find_crlf(
             max: MAX_INLINE_LINE_BYTES,
         });
     }
+    *offset = limit;
     Ok(None)
 }
 
@@ -262,8 +267,9 @@ pub(crate) fn finish_bulk(data: &[u8], bulk: PendingBulk) -> Result<ParsedSpan, 
 pub(crate) fn scan_inline(
     data: &[u8],
     max_args: usize,
+    offset: &mut usize,
 ) -> Result<Option<(ParsedSpan, usize)>, RespDecodeError> {
-    let Some((line_end, next_pos)) = find_crlf(data, 0)? else {
+    let Some((line_end, next_pos)) = find_crlf(data, 0, offset)? else {
         return Ok(None);
     };
     let line = &data[..line_end];

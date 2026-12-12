@@ -1,9 +1,11 @@
 //! Bounded subscriber registry, queue byte-accounting, and active-stripe state for Pub/Sub.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bytes::Bytes;
+use model::pattern::glob_match;
 use tokio::sync::{mpsc, watch};
 
 use super::ddb_fanout::{PUBSUB_STRIPES, channel_stripe};
@@ -243,18 +245,28 @@ impl SubscriberSlot {
         });
     }
 
-    fn listens_on(&self, stripe: u8) -> bool {
-        !self.patterns.is_empty()
-            || self
-                .channels
-                .iter()
-                .any(|ch| channel_stripe(ch.as_bytes()) == stripe)
-    }
-
     /// Non-blocking bounded enqueue enforcing both message-count and exact byte caps
     /// ([`queued_frame_charge`]). Returns `false` if the subscriber overflowed either cap
     /// or already closed.
-    pub(crate) fn try_enqueue(&self, frame: RespValue) -> bool {
+    pub(crate) fn try_enqueue(
+        &self,
+        pattern: Option<&Bytes>,
+        channel: &Bytes,
+        payload: &Bytes,
+    ) -> bool {
+        let frame = RespValue::Push(match pattern {
+            None => vec![
+                RespValue::bulk("message"),
+                RespValue::bulk(channel.clone()),
+                RespValue::bulk(payload.clone()),
+            ],
+            Some(pat) => vec![
+                RespValue::bulk("pmessage"),
+                RespValue::bulk(pat.clone()),
+                RespValue::bulk(channel.clone()),
+                RespValue::bulk(payload.clone()),
+            ],
+        });
         let charge = queued_frame_charge(&frame);
         let reserved = self
             .queued_bytes
@@ -281,12 +293,38 @@ pub(crate) struct BrokerState {
     pub(crate) exact_index: HashMap<(PubSubScope, String), BTreeSet<u64>>,
     pub(crate) pattern_index: HashMap<(PubSubScope, String), BTreeSet<u64>>,
     pub(crate) scope_patterns: HashMap<PubSubScope, BTreeSet<String>>,
-    pub(crate) exact_stripe_refs: HashMap<(PubSubScope, u8), usize>,
-    pub(crate) pattern_scope_refs: HashMap<PubSubScope, usize>,
+    pub(crate) exact_stripe_refs: HashMap<(PubSubScope, u8), BTreeMap<u64, usize>>,
+    pub(crate) pattern_scope_refs: HashMap<PubSubScope, BTreeMap<u64, usize>>,
     pub(crate) active_pollers: HashMap<(PubSubScope, u8), StripePollerHandle>,
 }
 
 impl BrokerState {
+    pub(crate) fn for_each_route(
+        &self,
+        scope: &PubSubScope,
+        channel: &str,
+        mut offer: impl FnMut(u64, Option<&Bytes>),
+    ) {
+        if let Some(ids) = self.exact_index.get(&(scope.clone(), channel.to_owned())) {
+            for &id in ids {
+                offer(id, None);
+            }
+        }
+        let Some(patterns) = self.scope_patterns.get(scope) else {
+            return;
+        };
+        for pat in patterns {
+            if glob_match(pat, channel)
+                && let Some(ids) = self.pattern_index.get(&(scope.clone(), pat.clone()))
+            {
+                let pattern = Bytes::copy_from_slice(pat.as_bytes());
+                for &id in ids {
+                    offer(id, Some(&pattern));
+                }
+            }
+        }
+    }
+
     pub(crate) fn total_subscriptions(&self, sub_id: u64) -> usize {
         self.subscribers
             .get(&sub_id)
@@ -295,11 +333,8 @@ impl BrokerState {
 
     pub(crate) fn is_stripe_active(&self, scope: &PubSubScope, stripe: u8) -> bool {
         self.exact_stripe_refs
-            .get(&(scope.clone(), stripe))
-            .copied()
-            .unwrap_or(0)
-            > 0
-            || self.pattern_scope_refs.get(scope).copied().unwrap_or(0) > 0
+            .contains_key(&(scope.clone(), stripe))
+            || self.pattern_scope_refs.contains_key(scope)
     }
 
     pub(crate) fn stop_idle_stripe(&mut self, scope: &PubSubScope, stripe: u8) {
@@ -325,18 +360,15 @@ impl BrokerState {
             .get_mut(&sub_id)
             .is_some_and(|slot| slot.names_mut(kind).insert(name.to_owned()));
         if inserted {
-            match kind {
-                SubKind::Exact => {
-                    let stripe = channel_stripe(name.as_bytes());
-                    *self
-                        .exact_stripe_refs
-                        .entry((scope.clone(), stripe))
-                        .or_insert(0) += 1;
-                }
-                SubKind::Pattern => {
-                    *self.pattern_scope_refs.entry(scope.clone()).or_insert(0) += 1;
-                }
-            }
+            // Reservations count during priming, before route_membership makes them visible.
+            let refs = match kind {
+                SubKind::Exact => self
+                    .exact_stripe_refs
+                    .entry((scope.clone(), channel_stripe(name.as_bytes())))
+                    .or_default(),
+                SubKind::Pattern => self.pattern_scope_refs.entry(scope.clone()).or_default(),
+            };
+            *refs.entry(sub_id).or_default() += 1;
         }
         inserted
     }
@@ -414,8 +446,9 @@ impl BrokerState {
             SubKind::Exact => decrement(
                 &mut self.exact_stripe_refs,
                 &(scope.clone(), channel_stripe(name.as_bytes())),
+                sub_id,
             ),
-            SubKind::Pattern => decrement(&mut self.pattern_scope_refs, scope),
+            SubKind::Pattern => decrement(&mut self.pattern_scope_refs, scope, sub_id),
         }
         for stripe in kind.stripes(name) {
             self.stop_idle_stripe(scope, stripe);
@@ -439,19 +472,29 @@ impl BrokerState {
     }
 
     /// Subscribers in `scope` whose subscriptions route rows of `stripe`.
-    pub(crate) fn stripe_subscribers(&self, scope: &PubSubScope, stripe: u8) -> Vec<u64> {
-        self.subscribers
-            .iter()
-            .filter(|(_, slot)| slot.scope == *scope && slot.listens_on(stripe))
-            .map(|(&id, _)| id)
+    pub(crate) fn stripe_subscribers(&self, scope: &PubSubScope, stripe: u8) -> HashSet<u64> {
+        self.exact_stripe_refs
+            .get(&(scope.clone(), stripe))
+            .into_iter()
+            .chain(self.pattern_scope_refs.get(scope))
+            .flat_map(|refs| refs.keys().copied())
             .collect()
     }
 }
 
-fn decrement<K: std::hash::Hash + Eq>(refs: &mut HashMap<K, usize>, key: &K) {
-    if let Some(count) = refs.get_mut(key) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+fn decrement<K: std::hash::Hash + Eq>(
+    refs: &mut HashMap<K, BTreeMap<u64, usize>>,
+    key: &K,
+    sub_id: u64,
+) {
+    if let Some(ids) = refs.get_mut(key) {
+        if let Some(count) = ids.get_mut(&sub_id) {
+            *count -= 1;
+            if *count == 0 {
+                ids.remove(&sub_id);
+            }
+        }
+        if ids.is_empty() {
             refs.remove(key);
         }
     }

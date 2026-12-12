@@ -125,6 +125,7 @@ enum OpenContainer {
 /// (`MAX_FRAME_BYTES`) and total node (`max_frame_nodes() <= MAX_FRAME_NODES`) budgets
 /// before allocation.
 pub struct RespDecoder {
+    line_offset: usize,
     pos: usize,
     nodes_reserved: usize,
     max_nodes: usize,
@@ -135,6 +136,7 @@ pub struct RespDecoder {
 impl Default for RespDecoder {
     fn default() -> Self {
         Self {
+            line_offset: 0,
             pos: 0,
             nodes_reserved: 0,
             max_nodes: MAX_FRAME_NODES,
@@ -163,6 +165,7 @@ impl RespDecoder {
 
     /// Reset all in-progress frame state (called automatically after completing a frame or on error).
     pub fn reset(&mut self) {
+        self.line_offset = 0;
         self.pos = 0;
         self.nodes_reserved = 0;
         self.pending_bulk = None;
@@ -192,7 +195,8 @@ impl RespDecoder {
             }
             if !is_resp_prefix(buf[0]) {
                 let max_args = self.max_nodes.saturating_sub(1).min(MAX_ARRAY_LEN);
-                let Some((span, consumed)) = scan_inline(buf, max_args)? else {
+                let Some((span, consumed)) = scan_inline(buf, max_args, &mut self.line_offset)?
+                else {
                     check_incomplete_frame_bound(buf.len())?;
                     return Ok(None);
                 };
@@ -224,7 +228,8 @@ impl RespDecoder {
             }
 
             let tag = buf[self.pos];
-            let Some((line_end, next_pos)) = find_crlf(buf, self.pos + 1)? else {
+            let Some((line_end, next_pos)) = find_crlf(buf, self.pos + 1, &mut self.line_offset)?
+            else {
                 check_incomplete_frame_bound(buf.len())?;
                 return Ok(None);
             };

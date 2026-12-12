@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, PutItemReq, QueryReq, ReturnValues, TableId, TablePort,
-    validate_item,
+    AttributeValue, Item, KeyCondition, MAX_ITEM_BYTES, PutItemReq, QueryReq, ReturnValues,
+    TableId, TablePort, validated_item_bytes,
 };
 
 use super::state::PubSubScope;
@@ -112,7 +112,7 @@ pub struct PubSubRow {
 }
 
 impl PubSubRow {
-    /// Build and validate (`validate_item`) one short-TTL (`ts_secs + 30`) fan-out row.
+    /// Build and validate one short-TTL (`ts_secs + 30`) fan-out row.
     pub fn build(
         scope: &PubSubScope,
         channel: &str,
@@ -130,13 +130,20 @@ impl PubSubRow {
         item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
         item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk.clone()));
         item.insert(ATTR_CH.to_owned(), AttributeValue::S(channel.to_owned()));
-        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(payload.to_vec()));
+        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(Vec::new()));
         item.insert(
             ATTR_TTL_SECS.to_owned(),
             AttributeValue::N(ttl_secs.to_string()),
         );
-        validate_item(&item)
+        let metadata = validated_item_bytes(&item, MAX_ITEM_BYTES)
             .map_err(|e| RespValue::error(format!("ERR pubsub payload invalid: {e}")))?;
+        // Binary values are charged by length. The placeholder includes the attribute name.
+        if payload.len() > MAX_ITEM_BYTES - metadata {
+            return Err(RespValue::error(
+                "ERR pubsub payload invalid: item exceeds size bound",
+            ));
+        }
+        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(payload.to_vec()));
         Ok(Self { sk, item })
     }
 
@@ -186,26 +193,26 @@ pub fn poll_pubsub_stripe(
     };
     let resp = table.query(&req)?;
     let mut events = Vec::with_capacity(resp.items.len());
-    for item in resp.items {
-        let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {
+    for mut item in resp.items {
+        let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
             continue;
         };
-        let Some(key) = parse_pubsub_sk(sk) else {
+        let Some(key) = parse_pubsub_sk(&sk) else {
             continue;
         };
-        let Some(AttributeValue::S(channel)) = item.get(ATTR_CH) else {
+        let Some(AttributeValue::S(channel)) = item.remove(ATTR_CH) else {
             continue;
         };
-        let payload = match item.get(ATTR_PAYLOAD) {
-            Some(AttributeValue::B(b)) => Bytes::copy_from_slice(b),
+        let payload = match item.remove(ATTR_PAYLOAD) {
+            Some(AttributeValue::B(b)) => Bytes::from(b.into_boxed_slice()),
             _ => Bytes::new(),
         };
         events.push(DdbPubSubEvent {
             ts_ms: key.ts_ms,
             seq: key.seq,
             origin_pod: key.origin_pod.to_owned(),
-            sk: sk.clone(),
-            channel: channel.clone(),
+            sk,
+            channel,
             payload,
         });
     }

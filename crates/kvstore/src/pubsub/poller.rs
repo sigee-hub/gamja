@@ -292,7 +292,7 @@ impl PollerRun {
                     Err(fault) => return CycleOutcome::Fault(fault),
                     Ok(Admission::Deliver) if remote => {
                         broker
-                            .deliver_remote(&self.spec.scope, &ev.channel, ev.payload)
+                            .deliver_local(&self.spec.scope, &ev.channel, || ev.payload)
                             .await;
                     }
                     Ok(Admission::SkewDropped) if remote => broker.record_skew_drop(),

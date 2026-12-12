@@ -414,3 +414,53 @@ async fn max_subscriptions_per_connection_cap_enforced() {
 
     broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn overlapping_routes_evict_once_per_full_queue() {
+    for count in [32, 64] {
+        let broker = make_broker(
+            "node-z",
+            Arc::new(InMemoryTablePort::new()),
+            Arc::new(MockClock::new(1_700_000_000_000)),
+            2,
+            4096,
+        );
+        let scope = PubSubScope::new("tenant-q", "aurora");
+        let channel = Bytes::from_static(b"saffron.179");
+        let mut subscribers = Vec::new();
+        for _ in 0..=count {
+            let sub = broker.register_subscriber(scope.clone()).await.unwrap();
+            broker
+                .subscribe(sub.id(), std::slice::from_ref(&channel))
+                .await
+                .unwrap();
+            broker
+                .psubscribe(sub.id(), &[Bytes::from_static(b"saffron.*")])
+                .await
+                .unwrap();
+            subscribers.push(sub);
+        }
+        let mut healthy = subscribers.pop().unwrap();
+        assert_eq!(
+            publish_on_test_worker(&broker, &scope, &channel, b"first")
+                .await
+                .unwrap(),
+            2 * (count + 1) as i64
+        );
+        healthy.try_recv().unwrap();
+        healthy.try_recv().unwrap();
+        assert_eq!(
+            publish_on_test_worker(&broker, &scope, &channel, b"second")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(healthy.queued_frames(), 2);
+        assert!(subscribers.iter().all(|sub| sub.is_disconnected()));
+        assert_eq!(broker.counters().slow_consumer_evictions, count as u64);
+        assert_eq!(broker.subscriber_count().await, 1);
+        #[cfg(debug_assertions)]
+        assert_eq!(broker.routing_work().1, 4 * (count + 1));
+        broker.shutdown().await;
+    }
+}

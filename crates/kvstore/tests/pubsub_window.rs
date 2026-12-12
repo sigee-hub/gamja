@@ -210,6 +210,16 @@ async fn baseline_window_overflow_fails_activation_with_an_explicit_error() {
     assert_eq!(reader.active_poller_count().await, 0);
     assert!(!sub.is_disconnected(), "the connection itself stays usable");
 
+    // A failed pattern baseline must release all stripe reservations.
+    assert!(
+        reader
+            .psubscribe(sub.id(), &[Bytes::from_static(b"rain.*")])
+            .await
+            .is_err()
+    );
+    assert_eq!(reader.subscription_count(sub.id()).await, Some(0));
+    assert_eq!(reader.active_poller_count().await, 0);
+
     // Other stripes activate normally on the same connection.
     reader
         .subscribe(sub.id(), &[Bytes::from(other)])
@@ -228,6 +238,34 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
     let (mate, other) = stripe_mates("orders");
     let mut hot = subscribe(&reader, "orders").await.unwrap();
     let mut hot_mate = subscribe(&reader, &mate).await.unwrap();
+    let names = [Bytes::from(mate)];
+    reader.subscribe(hot.id(), &names).await.unwrap();
+    reader.unsubscribe(hot.id(), &names).await.unwrap();
+    assert_eq!(reader.subscription_count(hot.id()).await, Some(1));
+    reader
+        .psubscribe(hot_mate.id(), &[Bytes::from_static(b"*")])
+        .await
+        .unwrap();
+    let mut patterns = reader.register_subscriber(scope()).await.unwrap();
+    reader
+        .psubscribe(
+            patterns.id(),
+            &[Bytes::from_static(b"o*"), Bytes::from_static(b"n*")],
+        )
+        .await
+        .unwrap();
+    reader
+        .punsubscribe(patterns.id(), &[Bytes::from_static(b"n*")])
+        .await
+        .unwrap();
+    let unrelated = reader
+        .register_subscriber(PubSubScope::new("tenant-z", "moon"))
+        .await
+        .unwrap();
+    reader
+        .subscribe(unrelated.id(), &[Bytes::from_static(b"orders")])
+        .await
+        .unwrap();
     let mut cold = subscribe(&reader, &other).await.unwrap();
 
     put_rows(
@@ -237,7 +275,7 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
         PUBSUB_MAX_WINDOW_ROWS as u32 + 1,
         "pod-x",
     );
-    for sub in [&mut hot, &mut hot_mate] {
+    for sub in [&mut hot, &mut hot_mate, &mut patterns] {
         tokio::time::timeout(Duration::from_secs(10), sub.wait_disconnected())
             .await
             .expect("stripe subscribers must be disconnected");
@@ -248,6 +286,8 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
     }
     assert_eq!(reader.counters().window_overflows, 1);
 
+    assert!(!unrelated.is_disconnected());
+    reader.disconnect(unrelated.id()).await;
     // The publisher and the other stripe are unaffected.
     assert!(!cold.is_disconnected());
     publish_on_test_worker(&writer, &scope(), b"orders", b"still-accepted")

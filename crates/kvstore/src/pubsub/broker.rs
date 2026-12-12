@@ -1,14 +1,14 @@
 //! Bounded local Pub/Sub broker with OOM-proof per-subscriber queues and
 //! demand-driven cross-pod `_gamja.kvstore.pubsub` stripe pollers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::{future::poll_fn, task::Poll};
 
 use bytes::Bytes;
 use contracts::table::TablePort;
-use model::pattern::glob_match;
 use model::time::Clock;
 use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 
@@ -37,6 +37,10 @@ pub struct PubSubBroker {
     next_seq: AtomicU32,
     ddb_polls: Arc<AtomicU64>,
     counters: AtomicCounters,
+    #[cfg(debug_assertions)]
+    local_copies: AtomicUsize,
+    #[cfg(debug_assertions)]
+    overflow_probes: AtomicUsize,
     query_permits: Arc<Semaphore>,
 }
 
@@ -67,6 +71,10 @@ impl PubSubBroker {
             next_seq: AtomicU32::new(1),
             ddb_polls: Arc::new(AtomicU64::new(0)),
             counters: AtomicCounters::default(),
+            #[cfg(debug_assertions)]
+            local_copies: AtomicUsize::new(0),
+            #[cfg(debug_assertions)]
+            overflow_probes: AtomicUsize::new(0),
             query_permits,
         })
     }
@@ -355,7 +363,7 @@ impl PubSubBroker {
     /// for the caller to schedule. The write returns the local delivery count on success.
     /// Validation errors leave subscriber queues untouched.
     ///
-    /// The payload is copied exactly once into broker-owned compact storage shared by
+    /// On the first local match the payload is copied once into broker-owned compact storage shared by
     /// every local subscriber queue, so queued frames never retain the caller's (possibly
     /// much larger) request buffer.
     pub async fn prepare_publish(
@@ -374,22 +382,27 @@ impl PubSubBroker {
             self.allocate_seq(),
             &self.config.pod_id,
         )?;
-        let payload = Bytes::copy_from_slice(payload);
-        let delivered = self.deliver_local(scope, channel_str, payload).await;
+        let delivered = self
+            .deliver_local(scope, channel_str, || {
+                #[cfg(debug_assertions)]
+                self.local_copies.fetch_add(1, Ordering::Relaxed);
+                Bytes::copy_from_slice(payload)
+            })
+            .await;
 
         let table = Arc::clone(&self.table);
         let table_id = self.config.pubsub_table_id;
         Ok(move || row.put(table.as_ref(), table_id).map(|_| delivered as i64))
     }
 
-    /// Deliver an event received from a remote pod to local subscribers (never writes back to DDB).
-    pub(crate) async fn deliver_remote(
-        &self,
-        scope: &PubSubScope,
-        channel: &str,
-        payload: Bytes,
-    ) -> usize {
-        self.deliver_local(scope, channel, payload).await
+    /// Local payload detachments and overflow membership checks for regression tests.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn routing_work(&self) -> (usize, usize) {
+        (
+            self.local_copies.load(Ordering::Relaxed),
+            self.overflow_probes.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn record_skew_drop(&self) {
@@ -460,63 +473,36 @@ impl PubSubBroker {
         st.pattern_scope_refs.clear();
     }
 
-    async fn deliver_local(&self, scope: &PubSubScope, channel: &str, payload: Bytes) -> usize {
+    pub(crate) async fn deliver_local(
+        &self,
+        scope: &PubSubScope,
+        channel: &str,
+        payload: impl FnOnce() -> Bytes,
+    ) -> usize {
+        let payload = LazyCell::new(payload);
         let mut delivered = 0usize;
-        let mut overflowed = Vec::new();
-        let ch_bytes = Bytes::copy_from_slice(channel.as_bytes());
+        let mut overflowed = HashSet::new();
+        let ch_bytes = LazyCell::new(|| Bytes::copy_from_slice(channel.as_bytes()));
 
         {
             let st = self.state.read().await;
-            let mut offer = |sub_id: u64, frame: RespValue| {
+            st.for_each_route(scope, channel, |sub_id, pattern| {
                 let Some(slot) = st.subscribers.get(&sub_id) else {
                     return;
                 };
+                #[cfg(debug_assertions)]
+                self.overflow_probes.fetch_add(1, Ordering::Relaxed);
                 if overflowed.contains(&sub_id) {
                     return;
                 }
-                if slot.try_enqueue(frame) {
+                if slot.try_enqueue(pattern, &ch_bytes, &payload) {
                     delivered += 1;
                 } else {
-                    // Recorded before the registration is removed so a concurrent idle
-                    // release can never hide the eviction from its connection.
+                    // Signal before removal so a concurrent idle release cannot hide eviction.
                     slot.mark_disconnected(DisconnectReason::SlowConsumer);
-                    overflowed.push(sub_id);
+                    overflowed.insert(sub_id);
                 }
-            };
-            if let Some(sub_ids) = st.exact_index.get(&(scope.clone(), channel.to_owned())) {
-                for &sub_id in sub_ids {
-                    offer(
-                        sub_id,
-                        RespValue::Push(vec![
-                            RespValue::bulk("message"),
-                            RespValue::BulkString(ch_bytes.clone()),
-                            RespValue::BulkString(payload.clone()),
-                        ]),
-                    );
-                }
-            }
-            if let Some(patterns) = st.scope_patterns.get(scope) {
-                for pat in patterns {
-                    if !glob_match(pat, channel) {
-                        continue;
-                    }
-                    let Some(sub_ids) = st.pattern_index.get(&(scope.clone(), pat.clone())) else {
-                        continue;
-                    };
-                    let pat_bytes = Bytes::copy_from_slice(pat.as_bytes());
-                    for &sub_id in sub_ids {
-                        offer(
-                            sub_id,
-                            RespValue::Push(vec![
-                                RespValue::bulk("pmessage"),
-                                RespValue::BulkString(pat_bytes.clone()),
-                                RespValue::BulkString(ch_bytes.clone()),
-                                RespValue::BulkString(payload.clone()),
-                            ]),
-                        );
-                    }
-                }
-            }
+            });
         }
 
         if !overflowed.is_empty() {

@@ -3,7 +3,7 @@
 use bytes::{Bytes, BytesMut};
 use kvstore::resp::{
     MAX_ARRAY_LEN, MAX_BULK_BYTES, MAX_INLINE_LINE_BYTES, MAX_NESTING_DEPTH, RespDecodeError,
-    RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes, encoded_len,
+    RespDecoder, RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes, encoded_len,
 };
 
 fn decode_all(raw: &[u8]) -> Result<Vec<RespValue>, RespDecodeError> {
@@ -296,4 +296,47 @@ fn encoded_len_matches_wire_bytes_for_every_variant_and_version() {
             );
         }
     }
+}
+
+#[test]
+fn fragmented_limit_lines_resume_and_reset() {
+    let mut decoder = RespDecoder::new();
+    let mut buf = BytesMut::new();
+    for typed in [false, true] {
+        let body = Bytes::from(vec![b'z'; MAX_INLINE_LINE_BYTES]);
+        if typed {
+            buf.extend_from_slice(b"+");
+        }
+        for byte in &body {
+            buf.extend_from_slice(&[*byte]);
+            assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+        }
+        buf.extend_from_slice(b"\r");
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+        buf.extend_from_slice(b"\n*2\r\n+a\r\n:42\r\n");
+        let expected = if typed {
+            RespValue::SimpleString(body)
+        } else {
+            RespValue::Array(vec![RespValue::BulkString(body)])
+        };
+        assert_eq!(decoder.decode(&mut buf).unwrap(), Some(expected));
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(RespValue::Array(vec![
+                RespValue::SimpleString(Bytes::from_static(b"a")),
+                RespValue::Integer(42)
+            ]))
+        );
+        assert!(buf.is_empty());
+    }
+    buf.extend_from_slice(b"+unfinished\r");
+    assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+    buf.extend_from_slice(b"x");
+    assert_eq!(decoder.decode(&mut buf), Err(RespDecodeError::InvalidCrlf));
+    buf.clear();
+    buf.extend_from_slice(b":7\r\n");
+    assert_eq!(
+        decoder.decode(&mut buf).unwrap(),
+        Some(RespValue::Integer(7))
+    );
 }

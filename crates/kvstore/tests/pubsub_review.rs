@@ -349,6 +349,22 @@ async fn queued_payloads_never_retain_the_callers_request_buffer() {
     let clock = Arc::new(MockClock::new(T0));
     let broker = broker_with("pod-a", &table, &clock, |_| {});
     let scope = PubSubScope::new("tenant-a", "default");
+    let unmatched = subscriber(&broker, b"citrine.x").await;
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"orders", b"none")
+            .await
+            .unwrap(),
+        0
+    );
+    broker.disconnect(unmatched.id()).await;
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"orders", b"empty")
+            .await
+            .unwrap(),
+        0
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(broker.routing_work().0, 0);
     let mut exact = subscriber(&broker, b"orders").await;
     let mut pattern = broker.register_subscriber(scope.clone()).await.unwrap();
     broker
@@ -368,6 +384,9 @@ async fn queued_payloads_never_retain_the_callers_request_buffer() {
     );
     drop(request);
 
+    #[cfg(debug_assertions)]
+    assert_eq!(broker.routing_work().0, 1);
+    let mut shared = None;
     for sub in [&mut exact, &mut pattern] {
         let frame = sub.recv().await.unwrap();
         let RespValue::Push(items) = &frame else {
@@ -381,7 +400,10 @@ async fn queued_payloads_never_retain_the_callers_request_buffer() {
                 );
             }
         }
-        assert_eq!(payload_of(&frame), arg);
+        let payload = payload_of(&frame);
+        assert_eq!(payload, arg);
+        let first = shared.get_or_insert_with(|| payload.clone());
+        assert_eq!(first.as_ptr(), payload.as_ptr());
         assert_eq!(sub.queued_bytes(), 0);
     }
     broker.shutdown().await;
@@ -422,4 +444,87 @@ async fn eviction_stays_visible_after_a_concurrent_idle_release() {
     assert!(!idle.is_disconnected());
     assert_eq!(broker.subscriber_count().await, 0);
     broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn item_limit_includes_variable_fanout_metadata() {
+    use contracts::table::validated_item_bytes;
+    use kvstore::pubsub::{channel_stripe, pubsub_pk};
+    for (pod, channel) in [("a", "x"), ("pod-927", "botanical.myrtle.82")] {
+        let scope = PubSubScope::new("tenant-a", "default");
+        let probe = InMemoryTablePort::new();
+        PubSubRow::build(&scope, channel, &[], T0, 1, pod)
+            .unwrap()
+            .put(&probe, TABLE_ID)
+            .unwrap();
+        let pk = pubsub_pk(
+            &scope.namespace,
+            &scope.cluster,
+            channel_stripe(channel.as_bytes()),
+        );
+        let metadata = validated_item_bytes(&probe.rows_for_pk(&pk)[0].1, MAX_ITEM_BYTES).unwrap();
+        let table = Arc::new(InMemoryTablePort::new());
+        let broker = broker_with(pod, &table, &Arc::new(MockClock::new(T0)), |cfg| {
+            cfg.max_subscriber_queue_bytes = 2 * MAX_ITEM_BYTES
+        });
+        let mut sub = subscriber(&broker, channel.as_bytes()).await;
+        let mut payload = vec![0xfe; MAX_ITEM_BYTES - metadata + 1];
+        assert!(
+            publish_on_test_worker(&broker, &scope, channel.as_bytes(), &payload)
+                .await
+                .is_err()
+        );
+        assert_eq!(sub.queued_bytes(), 0);
+        assert_eq!(table.row_count(), 0);
+        payload.pop();
+        assert_eq!(
+            publish_on_test_worker(&broker, &scope, channel.as_bytes(), &payload)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            validated_item_bytes(&table.rows_for_pk(&pk)[0].1, MAX_ITEM_BYTES).unwrap(),
+            MAX_ITEM_BYTES
+        );
+        let charge = sub.queued_bytes();
+        let frame = sub.try_recv().unwrap();
+        assert_eq!(charge, queued_frame_charge(&frame));
+        assert_eq!(payload_of(&frame), payload);
+        assert_eq!(sub.queued_bytes(), 0);
+        broker.shutdown().await;
+    }
+}
+
+#[test]
+fn owned_query_buffers_transfer_and_compact() {
+    use contracts::table::AttributeValue;
+    use kvstore::pubsub::{ATTR_PAYLOAD, channel_stripe, poll_pubsub_stripe, pubsub_pk};
+    let table = InMemoryTablePort::new();
+    let scope = PubSubScope::new("canopy", "west");
+    let pk = pubsub_pk(&scope.namespace, &scope.cluster, channel_stripe(b"fir"));
+    for seq in 1..=3 {
+        PubSubRow::build(&scope, "fir", &[], T0, seq, "peer")
+            .unwrap()
+            .put(&table, TABLE_ID)
+            .unwrap();
+    }
+    let compact = vec![0xff; 8192];
+    let ptr = compact.as_ptr() as usize;
+    let mut buffers = vec![compact, Vec::new(), Vec::with_capacity(1 << 20)];
+    buffers[2].push(0x80);
+    let page = parking_lot::Mutex::new(Some(buffers));
+    *table.query_page.lock() = Some(Box::new(move |_, response| {
+        for (item, bytes) in response.items.iter_mut().zip(page.lock().take().unwrap()) {
+            item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(bytes));
+        }
+        Ok(())
+    }));
+    let rows = poll_pubsub_stripe(&table, TABLE_ID, &pk, "", 3).unwrap();
+    assert_eq!(rows[0].payload.as_ptr() as usize, ptr);
+    assert_eq!(rows[0].payload, vec![0xff; 8192]);
+    assert!(rows[1].payload.is_empty());
+    assert_eq!(rows[2].payload.as_ref(), &[0x80]);
+    let compact = Vec::from(rows.into_iter().last().unwrap().payload);
+    assert_eq!(compact.capacity(), 1);
 }
