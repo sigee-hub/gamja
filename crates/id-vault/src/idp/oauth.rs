@@ -469,7 +469,7 @@ impl OidcIdp {
         for (k, v) in &user.principal_tags {
             tags.insert(k.clone(), v.clone());
         }
-        let claims = build_claims_struct(&ClaimsInput {
+        let access = ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,
             sub: &user.user_id,
@@ -483,12 +483,37 @@ impl OidcIdp {
             email_verified: Some(user.email_verified),
             groups,
             scope: Some(req.scope.to_owned()),
-            nonce: req.nonce.clone(),
+            nonce: None,
             tags: &tags,
             session_tags: req.session_tags,
             transitive_tag_keys: &user.transitive_tag_keys,
-        })?;
-        let access_token = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
+        };
+        let sign = jwks::jwt_signer(&self.store, &self.keys)?;
+        let access_token = sign(&build_claims_struct(&access)?)?;
+        // Only an initial user authentication can assert identity. A refresh
+        // family may originate from token exchange and carries no request nonce.
+        let id_token = if req.existing_family.is_none()
+            && req.token_purpose == TOKEN_PURPOSE_INTERACTIVE
+            && req.scope.split(' ').any(|scope| scope == "openid")
+        {
+            let empty = BTreeMap::new();
+            let identity = ClaimsInput {
+                token_use: jwks::TOKEN_USE_ID,
+                auth_time: Some(req.auth_time.ok_or(Error::Unauthorized)?),
+                nonce: req.nonce.clone(),
+                scope: None,
+                groups: Vec::new(),
+                tags: &empty,
+                session_tags: &empty,
+                transitive_tag_keys: &[],
+                email: None,
+                email_verified: None,
+                ..access
+            };
+            Some(sign(&build_claims_struct(&identity)?)?)
+        } else {
+            None
+        };
 
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
@@ -526,10 +551,10 @@ impl OidcIdp {
         })?;
 
         Ok(TokenResponse {
-            access_token: access_token.clone(),
+            access_token,
             token_type: "Bearer".to_owned(),
             expires_in: DEFAULT_TOKEN_TTL_SECS,
-            id_token: Some(access_token),
+            id_token,
             refresh_token: Some(refresh),
             scope: Some(req.scope.to_owned()),
             issued_token_type: None,

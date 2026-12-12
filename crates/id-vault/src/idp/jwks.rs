@@ -26,6 +26,7 @@ use crate::{idp::directory::DirectoryService, tables::SYSTEM_TENANT};
 pub(crate) const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
 pub const VAULT_BEARER_AUDIENCE: &str = "gamja-id-vault";
 pub const TOKEN_USE_ACCESS: &str = "access";
+pub const TOKEN_USE_ID: &str = "id";
 pub const TOKEN_USE_VAULT: &str = "vault";
 pub const TOKEN_PURPOSE_INTERACTIVE: &str = "interactive";
 pub const TOKEN_PURPOSE_EXCHANGED: &str = "exchanged";
@@ -220,11 +221,21 @@ pub fn jwks_document(store: &VaultStore, keys: &KeyHierarchy) -> Result<serde_js
 }
 
 pub fn sign_jwt(store: &VaultStore, keys: &KeyHierarchy, claims: &OidcClaims) -> Result<String> {
+    jwt_signer(store, keys)?(claims)
+}
+
+/// Resolve one key generation for all credentials in a single response.
+pub(super) fn jwt_signer(
+    store: &VaultStore,
+    keys: &KeyHierarchy,
+) -> Result<impl Fn(&OidcClaims) -> Result<String>> {
     let (kid, der) = ensure_signing_key(store, keys)?;
     let mut hdr = Header::new(Algorithm::ES256);
     hdr.kid = Some(kid);
     let key = EncodingKey::from_ec_der(&der);
-    encode(&hdr, claims, &key).map_err(|_| Error::backend_message("JWT signing failed"))
+    Ok(move |claims: &OidcClaims| {
+        encode(&hdr, claims, &key).map_err(|_| Error::backend_message("JWT signing failed"))
+    })
 }
 
 /// Verify an ES256 JWT against a strict list of expected audiences (fail-closed `aud` validation).
@@ -253,6 +264,26 @@ pub fn verify_token_with_audience(
     val.set_audience(expected_aud);
     let data = decode::<OidcClaims>(token, &key, &val).map_err(|_| Error::Unauthorized)?;
     Ok(data.claims)
+}
+
+/// Verify an ID assertion against the relying party's original authorization request.
+pub fn verify_id_token(
+    store: &VaultStore,
+    issuer: &str,
+    token: &str,
+    tenant: &str,
+    client_id: &str,
+    nonce: Option<&str>,
+) -> Result<OidcClaims> {
+    let claims = verify_token_with_audience(store, issuer, token, &[client_id])?;
+    if claims.token_use.as_deref() != Some(TOKEN_USE_ID)
+        || claims.tenant != tenant
+        || claims.nonce.as_deref() != nonce
+        || claims.auth_time.is_none()
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(claims)
 }
 
 /// Verify a Vault-scoped bearer token (`aud == VAULT_BEARER_AUDIENCE`, `token_use == "vault"`).
@@ -295,12 +326,7 @@ pub fn verify_access_token(
         .filter(|c| c.enabled)
         .ok_or(Error::Unauthorized)?;
     let claims = verify_token_with_audience(store, issuer, token, &[&client.client_id])?;
-    if claims.tenant != tenant {
-        return Err(Error::Unauthorized);
-    }
-    if let Some(ref tu) = claims.token_use
-        && tu != TOKEN_USE_ACCESS
-    {
+    if claims.tenant != tenant || claims.token_use.as_deref() != Some(TOKEN_USE_ACCESS) {
         return Err(Error::Unauthorized);
     }
     Ok(claims)
