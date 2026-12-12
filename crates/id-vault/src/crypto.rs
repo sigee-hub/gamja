@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 const ENVELOPE_CODEC_VERSION: u16 = 1;
 const KMS_CODEC_VERSION: u16 = 1;
-const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
 const DEK_CACHE_CAP: usize = 1024;
 const DEK_CACHE_TTL: Duration = Duration::from_secs(300);
 

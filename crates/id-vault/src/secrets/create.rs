@@ -1,4 +1,4 @@
-//! Atomic secret creation shared by the public API and the one-way import.
+//! Atomic secret writes shared by the public API and the one-way import.
 
 use super::*;
 use crate::tables::encode_json_item;
@@ -13,13 +13,14 @@ impl SecretsManager {
         caller: &VerifiedCaller,
         branch: &str,
     ) -> Result<Value> {
-        let meta = self.authorize_secret_creation(body, caller, branch)?;
+        let mut meta = self.authorize_secret_creation(body, caller, branch)?;
         if self.load_meta(&meta.tenant, branch, &meta.name)?.is_some() {
             return Err(Error::Conflict(
                 format!("secret '{}' already exists", meta.name).into(),
             ));
         }
-        self.create_authorized_secret(body, caller, meta)
+        let version = self.create_authorized_secret(body, caller, &mut meta)?;
+        Ok(json!({"ARN": meta.arn, "Name": meta.name, "VersionId": version.map(|v| v.version_id)}))
     }
 
     pub(crate) fn write_vault_secret(
@@ -28,24 +29,27 @@ impl SecretsManager {
         secret_string: String,
         caller: &VerifiedCaller,
         branch: &str,
-    ) -> Result<Value> {
+    ) -> Result<u64> {
         let tenant = caller.principal.namespace();
         let req = json!({ "Name": path, "SecretString": secret_string });
-        match self.load_meta(tenant, branch, path)? {
+        match self.load_for_write(tenant, branch, path)? {
             Some(meta) => {
                 // Vault checks literal paths first, but existing ARN IDs target the named secret.
                 let name = secret_name(path)?;
                 let target = if name != path {
-                    self.load_meta(tenant, branch, name)?
+                    self.load_for_write(tenant, branch, name)?
                         .ok_or(Error::NotFound)?
                 } else {
                     meta
                 };
                 self.put_secret_value(&req, caller, target)
+                    .map(|v| v.version_num)
             }
             None => {
-                let meta = self.authorize_secret_creation(&req, caller, branch)?;
-                self.create_authorized_secret(&req, caller, meta)
+                let mut meta = self.authorize_secret_creation(&req, caller, branch)?;
+                self.create_authorized_secret(&req, caller, &mut meta)?
+                    .map(|v| v.version_num)
+                    .ok_or_else(|| Error::corruption("missing Vault secret version"))
             }
         }
     }
@@ -70,8 +74,8 @@ impl SecretsManager {
         &self,
         body: &Value,
         caller: &VerifiedCaller,
-        mut meta: SecretMeta,
-    ) -> Result<Value> {
+        meta: &mut SecretMeta,
+    ) -> Result<Option<SecretVersionRecord>> {
         meta.description = body
             .get("Description")
             .and_then(Value::as_str)
@@ -80,20 +84,8 @@ impl SecretsManager {
             .get("KmsKeyId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let version = if body.get("SecretString").is_some() || body.get("SecretBinary").is_some() {
-            let (plain, is_binary) = extract_secret_bytes(body)?;
-            let requested_id = body.get("ClientRequestToken").and_then(Value::as_str);
-            Some(self.prepare_secret_version(
-                &mut meta,
-                &plain,
-                is_binary,
-                requested_id,
-                &["AWSCURRENT".to_owned()],
-            )?)
-        } else {
-            None
-        };
-        self.commit_secret_creation(&meta, version.as_ref())?;
+        let version = self.prepare_initial_value(meta, body)?;
+        self.commit_secret_creation(meta, version.as_ref())?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -101,7 +93,108 @@ impl SecretsManager {
             target: &meta.arn,
             outcome: "ok",
         })?;
-        Ok(json!({"ARN": meta.arn, "Name": meta.name, "VersionId": version.map(|v| v.version_id)}))
+        Ok(version)
+    }
+
+    pub(super) fn prepare_initial_value(
+        &self,
+        meta: &mut SecretMeta,
+        body: &Value,
+    ) -> Result<Option<SecretVersionRecord>> {
+        if body.get("SecretString").is_some() || body.get("SecretBinary").is_some() {
+            let (plain, is_binary) = extract_secret_bytes(body)?;
+            let requested_id = body.get("ClientRequestToken").and_then(Value::as_str);
+            self.prepare_secret_version(
+                meta,
+                &plain,
+                is_binary,
+                requested_id,
+                &["AWSCURRENT".to_owned()],
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn resolve_for_write(
+        &self,
+        tenant: &str,
+        branch: &str,
+        id: &str,
+    ) -> Result<(SecretMeta, String)> {
+        self.load_for_write(tenant, branch, secret_name(id)?)?
+            .ok_or(Error::NotFound)
+    }
+
+    fn replayed_version(
+        &self,
+        meta: &SecretMeta,
+        token: Option<&str>,
+        plaintext: &[u8],
+        is_binary: bool,
+    ) -> Result<Option<SecretVersionRecord>> {
+        let Some(id) = token.filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
+        let Some(existing) = self.store.get_json::<SecretVersionRecord>(
+            self.store.ids.vault_secrets,
+            &pk,
+            &format!("{SK_VER_PREFIX}{id}"),
+        )?
+        else {
+            return Ok(None);
+        };
+        if existing.is_binary != is_binary
+            || !model::crypto::ct_eq(
+                self.open_secret_version(meta, &existing)?.as_slice(),
+                plaintext,
+            )
+        {
+            return Err(Error::Conflict(
+                "version token already used for different contents".into(),
+            ));
+        }
+        Ok(Some(existing))
+    }
+
+    pub(super) fn commit_value(
+        &self,
+        meta: &mut SecretMeta,
+        body: &Value,
+        previous: String,
+        stages: &[String],
+    ) -> Result<SecretVersionRecord> {
+        let (plain, binary) = extract_secret_bytes(body)?;
+        let token = body.get("ClientRequestToken").and_then(Value::as_str);
+        if let Some(existing) = self.replayed_version(meta, token, &plain, binary)? {
+            // The token may have appeared after authorization. Only report stages
+            // from the same metadata snapshot, including its tags and deletion state.
+            let (_, current) = self
+                .load_for_write(&meta.tenant, &meta.branch, &meta.name)?
+                .ok_or(Error::NotFound)?;
+            if current != previous {
+                return Err(Error::Conflict("secret changed during token replay".into()));
+            }
+            return Ok(existing);
+        }
+        let version = self.prepare_secret_version(meta, &plain, binary, token, stages)?;
+        self.commit_secret(meta, Some(&version), Some(previous))?;
+        Ok(version)
+    }
+
+    pub(super) fn load_for_write(
+        &self,
+        tenant: &str,
+        branch: &str,
+        name: &str,
+    ) -> Result<Option<(SecretMeta, String)>> {
+        self.store.get_json_with_raw(
+            self.store.ids.vault_secrets,
+            &secret_pk(tenant, branch, name),
+            SK_META,
+        )
     }
 
     pub(super) fn new_meta(
@@ -136,15 +229,36 @@ impl SecretsManager {
         meta: &SecretMeta,
         version: Option<&SecretVersionRecord>,
     ) -> Result<()> {
+        self.commit_secret(meta, version, None)
+    }
+
+    // Match the exact metadata used to allocate the number, including its stage bindings.
+    pub(crate) fn commit_secret(
+        &self,
+        meta: &SecretMeta,
+        version: Option<&SecretVersionRecord>,
+        previous: Option<String>,
+    ) -> Result<()> {
         let table_id = self.store.ids.vault_secrets;
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
+        let absent = || ConditionExpr {
+            expression: "attribute_not_exists(pk)".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
         let mut items = vec![TransactWriteAction::Put {
             table_id,
             item: encode_json_item(&pk, SK_META, meta, |item| add_meta_index(meta, item))?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(pk)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
+            condition: Some(match previous {
+                Some(raw) => ConditionExpr {
+                    expression: "payload = :previous".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":previous".into(),
+                        AttributeValue::S(raw),
+                    )]),
+                },
+                None => absent(),
             }),
         }];
         if let Some(version) = version {
@@ -156,7 +270,7 @@ impl SecretsManager {
                     version,
                     |_| {},
                 )?,
-                condition: None,
+                condition: Some(absent()),
             });
         }
         let req = TransactWriteReq {
@@ -244,7 +358,7 @@ mod tests {
             policy_json: Some(json!({
                 "Version": "2012-10-17",
                 "Statement": [{"Effect": "Allow", "Resource": "*",
-                    "Action": [sm_act::CREATE_SECRET, sm_act::PUT_SECRET_VALUE, sm_act::DELETE_SECRET]}]
+                    "Action": [sm_act::CREATE_SECRET, sm_act::PUT_SECRET_VALUE, sm_act::GET_SECRET_VALUE, sm_act::DELETE_SECRET]}]
             }).to_string()),
         }).await?;
         let credentials = Credentials {
@@ -305,16 +419,32 @@ mod tests {
         let second = put(2)?;
         assert_eq!(metrics()?.read_ops_total, before + 2);
         let meta = manager.resolve_existing(caller.principal.namespace(), "dev", path)?;
-        assert_eq!(meta.version_stages["AWSPREVIOUS"], first["data"]["version"]);
-        assert_eq!(meta.version_stages["AWSCURRENT"], second["data"]["version"]);
+        assert_eq!(first["data"]["version"].as_u64(), Some(1));
+        assert_eq!(second["data"]["version"].as_u64(), Some(2));
+        assert_ne!(
+            meta.version_stages["AWSCURRENT"],
+            meta.version_stages["AWSPREVIOUS"]
+        );
+        let latest = manager.vault_kv_get(path, &caller, &opts)?;
+        assert_eq!(latest["request_id"], meta.version_stages["AWSCURRENT"]);
+        assert_eq!(
+            latest["data"]["metadata"]["version"],
+            second["data"]["version"]
+        );
+        assert_eq!(latest["data"]["data"]["value"], 2);
 
         // An ARN-shaped path is created literally, then resolves its named target on update.
         manager.vault_kv_put(&meta.arn, &json!(3), &caller, &opts)?;
         let by_arn = manager.vault_kv_put(&meta.arn, &json!(4), &caller, &opts)?;
         let updated = manager.resolve_existing(caller.principal.namespace(), "dev", path)?;
+        assert_eq!(by_arn["data"]["version"], 3);
         assert_eq!(
-            updated.version_stages["AWSCURRENT"],
-            by_arn["data"]["version"]
+            updated.version_stages["AWSPREVIOUS"],
+            meta.version_stages["AWSCURRENT"]
+        );
+        assert_eq!(
+            manager.vault_kv_get(path, &caller, &opts)?["request_id"],
+            updated.version_stages["AWSCURRENT"]
         );
 
         manager.handle_target("DeleteSecret", &json!({"SecretId": path}), &caller, &opts)?;
@@ -326,6 +456,237 @@ mod tests {
             manager.vault_kv_put("bad#path", &json!({}), &caller, &opts),
             Err(Error::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selected_version_survives_a_later_commit_and_aws_ids_stay_strings() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x53; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let tenant = caller.principal.namespace();
+        let opts = SecretRequestOpts::default();
+        let path = "app/history";
+        let get = json!({"SecretId": path});
+        let created = manager.handle_target(
+            "CreateSecret",
+            &json!({"Name":path,"SecretString":"first","ClientRequestToken":"first-id"}),
+            &caller,
+            &opts,
+        )?;
+        assert_eq!(created["VersionId"], "first-id");
+        let second = manager.vault_kv_put(path, &json!({"data":{"n":2}}), &caller, &opts)?;
+        assert_eq!(second["data"]["version"], 2);
+
+        // Fix the cutoff without relying on distinct wall-clock ticks.
+        let stale = manager
+            .load_for_write(tenant, DEFAULT_BRANCH, path)?
+            .unwrap();
+        let mut record = manager.select_version(&stale.0, &get, None)?;
+        record.created_at_ms = 10;
+        let pk = secret_pk(tenant, DEFAULT_BRANCH, path);
+        let table = manager.store.ids.vault_secrets;
+        manager.store.put_json(
+            table,
+            &pk,
+            &format!("{SK_VER_PREFIX}{}", record.version_id),
+            &record,
+            |_| {},
+        )?;
+
+        // Interleave a later write between selection and response serialization.
+        let selected = manager.get_secret_value(&get, &caller, DEFAULT_BRANCH, None)?;
+        let third = manager.handle_target(
+            "PutSecretValue",
+            &json!({"SecretId":path,"SecretString":"third","ClientRequestToken":"third-id"}),
+            &caller,
+            &opts,
+        )?;
+        assert_eq!(third["VersionId"], "third-id");
+        assert!(third.get("version_num").is_none());
+        let held = selected.into_vault_response()?;
+        assert_eq!(held["request_id"], record.version_id);
+        assert_eq!(held["data"]["metadata"]["version"], 2);
+        assert_eq!(held["data"]["data"]["n"], 2);
+        let historical = |cutoff| {
+            manager.vault_kv_get(
+                path,
+                &caller,
+                &SecretRequestOpts {
+                    branch: None,
+                    as_of_ms: Some(cutoff),
+                },
+            )
+        };
+        assert_eq!(historical(10)?, held);
+        assert!(matches!(historical(9), Err(Error::NotFound)));
+        let aws = manager.handle_target("GetSecretValue", &get, &caller, &opts)?;
+        assert_eq!(aws["VersionId"], "third-id");
+        assert!(aws["CreatedDate"].is_number());
+        assert_eq!(aws["SecretString"], "third");
+        assert!(aws.get("version_num").is_none());
+        let latest = manager.vault_kv_get(path, &caller, &opts)?;
+        assert_eq!(latest["data"]["metadata"]["version"], 3);
+        assert_eq!(latest["request_id"], aws["VersionId"]);
+
+        let err = manager
+            .put_secret_value(
+                &json!({"SecretString":"stale","ClientRequestToken":"loser"}),
+                &caller,
+                stale,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            TableConflict::of(&err),
+            Some(TableConflict::Condition(ConditionCheck::TxPut))
+        );
+        assert!(manager.store.get_item(table, &pk, "VER#loser")?.is_none());
+        assert_eq!(manager.vault_kv_get(path, &caller, &opts)?, latest);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_tag_save_cannot_rewind_current_or_reuse_number() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x55; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let opts = SecretRequestOpts::default();
+        let path = "custom/opal";
+        let put = |n| manager.vault_kv_put(path, &json!({"data":{"n":n}}), &caller, &opts);
+        assert_eq!(put(1)?["data"]["version"], 1);
+        let (mut stale, previous) =
+            manager.resolve_for_write(caller.principal.namespace(), DEFAULT_BRANCH, path)?;
+        stale.tags.insert("shade".into(), "green".into());
+        assert_eq!(put(2)?["data"]["version"], 2);
+        let err = manager
+            .commit_secret(&stale, None, Some(previous))
+            .unwrap_err();
+        assert_eq!(
+            TableConflict::of(&err),
+            Some(TableConflict::Condition(ConditionCheck::TxPut))
+        );
+        let latest = manager.vault_kv_get(path, &caller, &opts)?;
+        assert_eq!(latest["data"]["metadata"]["version"], 2);
+        assert_eq!(latest["data"]["data"]["n"], 2);
+        assert_eq!(put(3)?["data"]["version"], 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_replay_keeps_original_row_and_stage_bindings() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x56; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let opts = SecretRequestOpts::default();
+        let path = "custom/iris";
+        let tenant = caller.principal.namespace();
+        let body = json!({"SecretId":path,"SecretString":"iris","ClientRequestToken":"violet"});
+        manager.handle_target("CreateSecret", &json!({"Name":path}), &caller, &opts)?;
+        let snapshot = || manager.resolve_for_write(tenant, DEFAULT_BRANCH, path);
+        // A reads the empty secret, then B commits the same token.
+        let before_insert = snapshot()?;
+        let committed = manager.put_secret_value(&body, &caller, snapshot()?)?;
+        let (meta, after_insert) = snapshot()?;
+        assert_eq!(meta.next_ver_num, 2);
+        assert!(matches!(
+            manager.put_secret_value(&body, &caller, before_insert),
+            Err(Error::Conflict(_))
+        ));
+        let retried = manager.put_secret_value(&body, &caller, snapshot()?)?;
+        assert_eq!(retried.aws["VersionId"], "violet");
+        assert_eq!(retried.aws["VersionStages"], json!(["AWSCURRENT"]));
+        assert_eq!(retried.version_num, committed.version_num);
+        assert_eq!(retried.version_num, 1);
+        assert_eq!(snapshot()?.1, after_insert);
+        let row = || {
+            manager.store.get_item(
+                manager.store.ids.vault_secrets,
+                &secret_pk(tenant, DEFAULT_BRANCH, path),
+                "VER#violet",
+            )
+        };
+        let original = row()?.unwrap();
+        manager.vault_kv_put(path, &json!({"data":{"n":2}}), &caller, &opts)?;
+        let (mut meta, raw) = snapshot()?;
+        let replay = manager.put_secret_value(&body, &caller, snapshot()?)?;
+        assert_eq!(replay.version_num, 1);
+        assert_eq!(replay.aws["VersionStages"], json!(["AWSPREVIOUS"]));
+        for conflicting in [
+            json!({"SecretString":"changed"}),
+            json!({"SecretBinary":STANDARD.encode("iris")}),
+        ] {
+            let mut request = conflicting;
+            request["SecretId"] = json!(path);
+            request["ClientRequestToken"] = json!("violet");
+            assert!(matches!(
+                manager.handle_target("PutSecretValue", &request, &caller, &opts),
+                Err(Error::Conflict(_))
+            ));
+        }
+        // Even a fresh metadata comparison cannot authorize a duplicate insert.
+        let duplicate = manager.prepare_secret_version(
+            &mut meta,
+            b"changed",
+            false,
+            Some("violet"),
+            &["AWSCURRENT".into()],
+        )?;
+        let err = manager
+            .commit_secret(&meta, Some(&duplicate), Some(raw.clone()))
+            .unwrap_err();
+        assert_eq!(
+            TableConflict::of(&err),
+            Some(TableConflict::Condition(ConditionCheck::TxPut))
+        );
+        assert_eq!(row()?.unwrap(), original);
+        assert_eq!(snapshot()?.1, raw);
+        assert_eq!(
+            manager.vault_kv_put(path, &json!(3), &caller, &opts)?["data"]["version"],
+            3
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_secret_and_exhausted_number_fail_before_writing() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x54; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let writes = |table| {
+            manager
+                .store
+                .table
+                .table_metrics(table)
+                .map(|m| m.write_ops_total)
+        };
+        let ids = manager.store.ids;
+        let before = (writes(ids.vault_secrets)?, writes(ids.vault_kms_audit)?);
+        let limit = crate::crypto::MAX_ENVELOPE_BYTES - ring::aead::AES_256_GCM.tag_len();
+        let oversized = "x".repeat(limit + 1);
+        assert!(matches!(
+            manager.write_vault_secret("large", oversized, &caller, DEFAULT_BRANCH),
+            Err(Error::InvalidArgument(_))
+        ));
+        let mut meta = manager.new_meta(
+            caller.principal.namespace(),
+            &caller.account_id,
+            DEFAULT_BRANCH,
+            "full",
+        );
+        meta.next_ver_num = u64::MAX;
+        assert!(matches!(
+            manager.prepare_secret_version(&mut meta, b"x", false, None, &[]),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            (writes(ids.vault_secrets)?, writes(ids.vault_kms_audit)?),
+            before
+        );
         Ok(())
     }
 }

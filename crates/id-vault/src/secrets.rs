@@ -51,6 +51,11 @@ pub(crate) struct SecretVersionRecord {
     pub is_binary: bool,
 }
 
+pub(crate) struct VersionedSecret {
+    pub aws: Value,
+    pub version_num: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SecretRequestOpts {
     pub branch: Option<String>,
@@ -95,10 +100,12 @@ impl SecretsManager {
             "CreateSecret" => self.create_secret(body, caller, &branch),
             "PutSecretValue" => {
                 let id = req_str(body, "SecretId")?;
-                let meta = self.resolve_existing(caller.principal.namespace(), &branch, id)?;
-                self.put_secret_value(body, caller, meta)
+                let meta = self.resolve_for_write(caller.principal.namespace(), &branch, id)?;
+                self.put_secret_value(body, caller, meta).map(|v| v.aws)
             }
-            "GetSecretValue" => self.get_secret_value(body, caller, &branch, opts.as_of_ms),
+            "GetSecretValue" => self
+                .get_secret_value(body, caller, &branch, opts.as_of_ms)
+                .map(|v| v.aws),
             "UpdateSecret" => self.update_secret(body, caller, &branch),
             "DeleteSecret" => self.delete_secret(body, caller, &branch),
             "RestoreSecret" => self.restore_secret(body, caller, &branch),
@@ -115,24 +122,20 @@ impl SecretsManager {
         }
     }
 
-    pub(crate) fn put_secret_value(
+    fn put_secret_value(
         &self,
         body: &Value,
         caller: &VerifiedCaller,
-        mut meta: SecretMeta,
-    ) -> Result<Value> {
+        (mut meta, previous): (SecretMeta, String),
+    ) -> Result<VersionedSecret> {
         if meta.deleted_at_ms.is_some() {
             return Err(Error::Conflict("secret is marked for deletion".into()));
         }
         self.authz
             .authorize_caller(caller, sm_act::PUT_SECRET_VALUE, &meta.arn, &meta.tags)?;
-        let (plaintext, is_binary) = extract_secret_bytes(body)?;
-        let requested_id = body.get("ClientRequestToken").and_then(Value::as_str);
         let stages = parse_string_list(body.get("VersionStages"))
             .unwrap_or_else(|| vec!["AWSCURRENT".to_owned()]);
-        let ver_id =
-            self.write_secret_version(&mut meta, &plaintext, is_binary, requested_id, &stages)?;
-        self.save_meta(&meta)?;
+        let ver = self.commit_value(&mut meta, body, previous, &stages)?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -140,21 +143,24 @@ impl SecretsManager {
             target: &meta.arn,
             outcome: "ok",
         })?;
-        Ok(json!({
-            "ARN": meta.arn,
-            "Name": meta.name,
-            "VersionId": ver_id,
-            "VersionStages": stages,
-        }))
+        Ok(VersionedSecret {
+            aws: json!({
+                "ARN": meta.arn,
+                "Name": meta.name,
+                "VersionId": ver.version_id,
+                "VersionStages": stages_for_version(&meta.version_stages, &ver.version_id),
+            }),
+            version_num: ver.version_num,
+        })
     }
 
-    fn get_secret_value(
+    pub(crate) fn get_secret_value(
         &self,
         body: &Value,
         caller: &VerifiedCaller,
         branch: &str,
         as_of_ms: Option<u64>,
-    ) -> Result<Value> {
+    ) -> Result<VersionedSecret> {
         let secret_id = req_str(body, "SecretId")?;
         let meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
         if meta.deleted_at_ms.is_some() {
@@ -186,7 +192,10 @@ impl SecretsManager {
                 .map_err(|_| Error::corruption("non-utf8 secret string"))?;
             out["SecretString"] = Value::String(s.to_owned());
         }
-        Ok(out)
+        Ok(VersionedSecret {
+            aws: out,
+            version_num: ver.version_num,
+        })
     }
 
     fn open_secret_version(
@@ -204,7 +213,8 @@ impl SecretsManager {
 
     fn update_secret(&self, body: &Value, caller: &VerifiedCaller, branch: &str) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::UPDATE_SECRET, &meta.arn, &meta.tags)?;
         if let Some(desc) = body.get("Description").and_then(Value::as_str) {
@@ -213,9 +223,14 @@ impl SecretsManager {
         if let Some(kid) = body.get("KmsKeyId").and_then(Value::as_str) {
             meta.kms_key_id = Some(kid.to_owned());
         }
-        let ver_id = self.maybe_write_initial_value(&mut meta, body, now_ms())?;
-        meta.last_changed_ms = now_ms();
-        self.save_meta(&meta)?;
+        let version = if body.get("SecretString").is_some() || body.get("SecretBinary").is_some() {
+            Some(self.commit_value(&mut meta, body, previous, &["AWSCURRENT".to_owned()])?)
+        } else {
+            meta.last_changed_ms = now_ms();
+            self.commit_secret(&meta, None, Some(previous))?;
+            None
+        };
+        let ver_id = version.map(|v| v.version_id);
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -233,7 +248,8 @@ impl SecretsManager {
         branch: &str,
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::DELETE_SECRET, &meta.arn, &meta.tags)?;
         let force = body
@@ -273,7 +289,7 @@ impl SecretsManager {
         let sched = now.saturating_add(days.saturating_mul(MS_PER_DAY));
         meta.deleted_at_ms = Some(now);
         meta.scheduled_deletion_ms = Some(sched);
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -290,13 +306,14 @@ impl SecretsManager {
 
     fn restore_secret(&self, body: &Value, caller: &VerifiedCaller, branch: &str) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::RESTORE_SECRET, &meta.arn, &meta.tags)?;
         meta.deleted_at_ms = None;
         meta.scheduled_deletion_ms = None;
         meta.last_changed_ms = now_ms();
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -307,38 +324,6 @@ impl SecretsManager {
         Ok(json!({ "ARN": meta.arn, "Name": meta.name }))
     }
 
-    fn maybe_write_initial_value(
-        &self,
-        meta: &mut SecretMeta,
-        body: &Value,
-        _now: u64,
-    ) -> Result<Option<String>> {
-        if body.get("SecretString").is_none() && body.get("SecretBinary").is_none() {
-            return Ok(None);
-        }
-        let (plain, is_bin) = extract_secret_bytes(body)?;
-        let requested_id = body.get("ClientRequestToken").and_then(Value::as_str);
-        let stages = vec!["AWSCURRENT".to_owned()];
-        self.write_secret_version(meta, &plain, is_bin, requested_id, &stages)
-            .map(Some)
-    }
-
-    fn write_secret_version(
-        &self,
-        meta: &mut SecretMeta,
-        plaintext: &[u8],
-        is_binary: bool,
-        requested_id: Option<&str>,
-        stages: &[String],
-    ) -> Result<String> {
-        let rec = self.prepare_secret_version(meta, plaintext, is_binary, requested_id, stages)?;
-        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        let sk = format!("{SK_VER_PREFIX}{}", rec.version_id);
-        self.store
-            .put_json(self.store.ids.vault_secrets, &pk, &sk, &rec, |_| {})?;
-        Ok(rec.version_id)
-    }
-
     fn prepare_secret_version(
         &self,
         meta: &mut SecretMeta,
@@ -347,8 +332,16 @@ impl SecretsManager {
         requested_id: Option<&str>,
         stages: &[String],
     ) -> Result<SecretVersionRecord> {
+        // Reject before tenant_dek can provision a key for a new tenant.
+        if plaintext.len() > crate::crypto::MAX_ENVELOPE_BYTES - ring::aead::AES_256_GCM.tag_len() {
+            return Err(Error::InvalidArgument(
+                "secret exceeds ciphertext limit".into(),
+            ));
+        }
         let ver_num = meta.next_ver_num;
-        meta.next_ver_num = meta.next_ver_num.saturating_add(1);
+        meta.next_ver_num = ver_num
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict("secret version exhausted".into()))?;
         let ver_id = match requested_id {
             Some(id) if !id.is_empty() => id.to_owned(),
             _ => {
@@ -425,14 +418,6 @@ impl SecretsManager {
         let pk = secret_pk(tenant, branch, name);
         self.store
             .get_json(self.store.ids.vault_secrets, &pk, SK_META)
-    }
-
-    pub(crate) fn save_meta(&self, meta: &SecretMeta) -> Result<()> {
-        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        self.store
-            .put_json(self.store.ids.vault_secrets, &pk, SK_META, meta, |item| {
-                add_meta_index(meta, item)
-            })
     }
 
     fn secret_arn(&self, account_id: &str, name: &str) -> String {
