@@ -503,6 +503,7 @@ impl TableEngine {
             let _schema = self.get_table_schema_for_write(tx, req.table_id)?;
             let mut fence = load_split_state_tx(tx, req.table_id)?;
             if apply_split_seal_transition(&mut fence, req)? {
+                self.ensure_no_prepared_rows(req.table_id)?;
                 let key = keys::meta_key(req.table_id, b"split_state")?;
                 tx.put(&key, &fence.encode()?)?;
             }

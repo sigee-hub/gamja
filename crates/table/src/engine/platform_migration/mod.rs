@@ -49,6 +49,7 @@ impl TableEngine {
         target: &TableSchema,
         run: &mut MigrationRun,
     ) -> Result<()> {
+        self.ensure_no_prepared_rows(run.table_id)?;
         let mut phase = {
             let snap = self.store.snapshot()?;
             match snap.get(&run.meta_key)? {

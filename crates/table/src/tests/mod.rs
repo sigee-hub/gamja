@@ -586,6 +586,10 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
             key: tkey("ta", Some(3)),
             condition: None,
         },
+        schema_version: 1,
+        incarnation: 42,
+        max_item_bytes: contracts::table::MAX_ITEM_BYTES,
+        update_image: None,
         expected_old_hash: Some([0xAB; 32]),
         expires_at_ms: 1_700_000_030_000,
     };

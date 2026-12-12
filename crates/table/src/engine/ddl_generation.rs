@@ -85,6 +85,8 @@ impl TableEngine {
                         .into(),
                     ));
                 }
+                self.ensure_no_prepared_rows(expected_old_id)?;
+                self.ensure_no_prepared_rows(new_id)?;
                 tx.put(&global_name_key, &new_bytes)?;
                 stamp_generation_activated_at(tx, new_id, clock)?;
                 Ok(new_schema)
@@ -134,6 +136,7 @@ impl TableEngine {
                         "generation destination name is already bound",
                     ));
                 }
+                self.ensure_no_prepared_rows(table_id)?;
                 tx.put(&global_name_key, &id_bytes)?;
                 stamp_generation_activated_at(tx, table_id, clock)?;
                 Ok(schema)
@@ -163,6 +166,7 @@ impl TableEngine {
             let (removed, pending) =
                 self.run_write_tx_locked_deferred(expected_id, &ctx, |tx| {
                     if tx.get(&global_name_key)?.as_deref() == Some(expected_bytes.as_slice()) {
+                        self.ensure_no_prepared_rows(expected_id)?;
                         tx.delete(&global_name_key)?;
                         Ok(true)
                     } else {

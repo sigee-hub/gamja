@@ -18,6 +18,7 @@ vector = { path = "../vector" }
 volume = { path = "../volume" }
 
 [dev-dependencies]
+transport = { path = "../transport" }
 contracts = { path = "../contracts", features = ["test-support"] }
 placement = { path = "../placement" }
 replication = { path = "../replication" }

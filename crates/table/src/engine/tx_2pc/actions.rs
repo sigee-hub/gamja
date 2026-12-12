@@ -5,13 +5,12 @@ use crate::{
     engine::{
         cdc_gate::CdcEmission,
         projection::{
-            ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_preimage_tx,
-            validate_key_against_schema, validate_platform_key_not_reserved,
+            ItemTransition, RowPreimage, apply_item_transition, validate_key_against_schema,
+            validate_platform_key_not_reserved,
         },
         write_tx::TableWriteTx,
     },
     expr::{CompiledCondition, CompiledUpdate},
-    keys,
 };
 use contracts::table::{
     ConditionCheck, Item, PartitionId, ReturnValues, TableConflict, TableKey, TableSchema,
@@ -37,12 +36,12 @@ pub(super) fn extract_action_key<'a>(
     }
 }
 
-pub(super) fn validate_action_preconditions(
+pub(super) fn plan_action(
     action: &TransactWriteAction,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
-) -> Result<()> {
+) -> Result<Option<Item>> {
     let max_item_bytes = schema.max_item_bytes();
     match action {
         TransactWriteAction::ConditionCheck { condition, .. } => {
@@ -52,27 +51,12 @@ pub(super) fn validate_action_preconditions(
                 return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
             }
         }
-        TransactWriteAction::Put {
-            item, condition, ..
-        } => {
+        TransactWriteAction::Put { condition, .. } => {
             validate_platform_key_not_reserved(schema, key)?;
             if let Some(c) = condition
                 && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
-            }
-            for vidx in &schema.vector_indexes {
-                if let Some(val) = item.get(&vidx.vector_attr) {
-                    match val {
-                        contracts::table::AttributeValue::V(v)
-                            if v.len() == vidx.dimension as usize => {}
-                        _ => {
-                            return Err(Error::InvalidArgument(
-                                "vector attribute invalid or dimension mismatch".into(),
-                            ));
-                        }
-                    }
-                }
             }
         }
         TransactWriteAction::Update {
@@ -84,13 +68,15 @@ pub(super) fn validate_action_preconditions(
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
             }
-            let _ = CompiledUpdate::compile_with_limit(update, max_item_bytes)?.apply_with_limit(
-                old_item,
-                key,
-                &schema.key_schema,
-                ReturnValues::None,
-                max_item_bytes,
-            )?;
+            let (item, _) = CompiledUpdate::compile_with_limit(update, max_item_bytes)?
+                .apply_with_limit(
+                    old_item,
+                    key,
+                    &schema.key_schema,
+                    ReturnValues::None,
+                    max_item_bytes,
+                )?;
+            return Ok(Some(item));
         }
         TransactWriteAction::Delete { condition, .. } => {
             if let Some(c) = condition
@@ -100,109 +86,47 @@ pub(super) fn validate_action_preconditions(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-pub(super) fn apply_transact_action_tx(
-    tx: &mut TableWriteTx,
-    schema: &TableSchema,
-    partition_id: PartitionId,
-    action: &TransactWriteAction,
-    now_ms: u64,
-) -> Result<()> {
-    let max_item_bytes = schema.max_item_bytes();
-    let key = extract_action_key(action, schema)?;
-    enforce_split_range_tx(tx, schema.id, &key.pk)?;
-    let row_key = keys::row_key(schema.id, &key)?;
-    let old = load_row_preimage_tx(tx, &row_key, max_item_bytes)?;
-    match action {
-        TransactWriteAction::ConditionCheck { condition, .. } => {
-            if !CompiledCondition::compile_with_limit(condition, max_item_bytes)?
-                .eval_opt(old.logical_item())?
-            {
-                return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
-            }
-            Ok(())
-        }
-        TransactWriteAction::Put {
-            item, condition, ..
-        } => {
-            validate_platform_key_not_reserved(schema, &key)?;
-            if let Some(c) = condition
-                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
-                    .eval_opt(old.logical_item())?
-            {
-                return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
-            }
-            apply_item_transition(
-                tx,
-                ItemTransition {
-                    schema,
-                    partition_id,
-                    key: &key,
-                    old: &old,
-                    new_item: Some(item),
-                    preencoded_raw: None,
-                    timestamp_ms: now_ms,
-                    cdc: CdcEmission::DemandGated,
-                },
-            )
-        }
-        TransactWriteAction::Update {
-            update, condition, ..
-        } => {
-            validate_platform_key_not_reserved(schema, &key)?;
-            if let Some(c) = condition
-                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
-                    .eval_opt(old.logical_item())?
-            {
-                return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
-            }
-            let (new_item, _) = CompiledUpdate::compile_with_limit(update, max_item_bytes)?
-                .apply_with_limit(
-                    old.logical_item(),
-                    &key,
-                    &schema.key_schema,
-                    ReturnValues::None,
-                    max_item_bytes,
-                )?;
-            apply_item_transition(
-                tx,
-                ItemTransition {
-                    schema,
-                    partition_id,
-                    key: &key,
-                    old: &old,
-                    new_item: Some(&new_item),
-                    preencoded_raw: None,
-                    timestamp_ms: now_ms,
-                    cdc: CdcEmission::DemandGated,
-                },
-            )
-        }
-        TransactWriteAction::Delete { condition, .. } => {
-            if let Some(c) = condition
-                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
-                    .eval_opt(old.logical_item())?
-            {
-                return Err(TableConflict::Condition(ConditionCheck::TxDelete).into());
-            }
-            if old.item.is_some() {
-                apply_item_transition(
-                    tx,
-                    ItemTransition {
-                        schema,
-                        partition_id,
-                        key: &key,
-                        old: &old,
-                        new_item: None,
-                        preencoded_raw: None,
-                        timestamp_ms: now_ms,
-                        cdc: CdcEmission::DemandGated,
-                    },
-                )?;
-            }
-            Ok(())
-        }
+/// Put already owns its postimage. Only Update needs an additional resolved image.
+pub(super) struct PlannedAction<'a> {
+    pub action: &'a TransactWriteAction,
+    pub update_image: Option<&'a Item>,
+    pub key: &'a TableKey,
+    pub old: &'a RowPreimage,
+}
+
+impl PlannedAction<'_> {
+    pub fn project(
+        &self,
+        tx: &mut TableWriteTx,
+        schema: &TableSchema,
+        partition_id: PartitionId,
+        now_ms: u64,
+    ) -> Result<()> {
+        let new_item = match self.action {
+            TransactWriteAction::ConditionCheck { .. } => return Ok(()),
+            TransactWriteAction::Put { item, .. } => Some(item),
+            TransactWriteAction::Update { .. } => Some(
+                self.update_image
+                    .ok_or_else(|| Error::corruption("missing prepared update image"))?,
+            ),
+            TransactWriteAction::Delete { .. } if self.old.item.is_none() => return Ok(()),
+            TransactWriteAction::Delete { .. } => None,
+        };
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema,
+                partition_id,
+                key: self.key,
+                old: self.old,
+                new_item,
+                preencoded_raw: None,
+                timestamp_ms: now_ms,
+                cdc: CdcEmission::DemandGated,
+            },
+        )
     }
 }

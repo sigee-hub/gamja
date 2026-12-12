@@ -155,7 +155,7 @@ define_magics! {
     /// Table platform schema migration state record (`crates/table/src/engine/platform_migration/specs.rs`).
     TablePlatformMigration => b"GJPM01",
     /// Table 2PC lock record (`crates/table/src/engine/codec/tx_cdc.rs`).
-    TableLockRecord => b"GJTL01",
+    TableLockRecord => b"GJTL02",
     /// Table CDC record (`crates/table/src/engine/codec/tx_cdc.rs`).
     TableCdcRecord => b"GJCD01",
     /// Table stream generation metadata (`crates/table/src/engine/stream_gen.rs`).

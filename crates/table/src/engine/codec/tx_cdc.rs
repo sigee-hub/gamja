@@ -1,17 +1,17 @@
-//! Binary codecs for 2PC prepared transaction locks (`GJTL01`), CDC outbox (`GJCD01`), and key helpers.
+//! Binary codecs for 2PC prepared transaction locks (`GJTL02`), CDC outbox (`GJCD01`), and key helpers.
 
 use crate::{
     engine::{
-        codec::{decode_tagged_or_slab, encode_inline_or_slab_tx, encode_item_bytes},
+        codec::{decode_tagged_or_slab, encode_inline_or_slab_tx, encode_item_bytes_with_limit},
         write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, PartitionId, TableId, TableKey,
-    TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
-    encode_item_into_with_limit, encode_transact_action_into,
+    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES,
+    PartitionId, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
+    decode_transact_action, encode_item_into_with_limit, encode_transact_action_into,
 };
 use model::{
     Error, Result,
@@ -55,11 +55,32 @@ pub struct PreparedTxRecord {
     pub row_key: Vec<u8>,
     pub lock_key: Vec<u8>,
     pub action: TransactWriteAction,
+    pub schema_version: u64,
+    pub incarnation: u64,
+    pub max_item_bytes: usize,
+    pub update_image: Option<Item>,
     pub expected_old_hash: Option<[u8; 32]>,
     pub expires_at_ms: u64,
 }
 
 impl PreparedTxRecord {
+    pub(crate) fn store_tx(&self, tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
+        let stored = super::encode_raw_or_slab_owned_tx(tx, self.encode()?, None)?;
+        tx.put_value_owned(key, stored)
+    }
+
+    pub(crate) fn load_tx(tx: &TableWriteTx, key: &[u8]) -> Result<Option<Self>> {
+        tx.with_value(key, |raw| {
+            Self::decode(&super::decode_raw_or_slab_tx(tx, raw)?)
+        })
+    }
+
+    pub(crate) fn delete_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
+        let stored = tx.get(key)?;
+        super::release_slab_blob_tx(tx, stored.as_deref())?;
+        tx.delete(key)
+    }
+
     pub fn global_record_key(tx_id: TransactId, partition_id: PartitionId) -> Result<Vec<u8>> {
         let mut suffix = Vec::with_capacity(4 + 16 + 8);
         suffix.extend_from_slice(b"2pc/");
@@ -75,7 +96,7 @@ impl PreparedTxRecord {
         keys::global_meta_key(&suffix)
     }
 
-    /// Encodes this 2PC prepared transaction lock record in BLAKE3-sealed `GJTL01` format.
+    /// Encodes this 2PC prepared transaction lock record in BLAKE3-sealed `GJTL02` format.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.tx_id.validate()?;
         self.partition_id.validate()?;
@@ -106,6 +127,19 @@ impl PreparedTxRecord {
                     out.extend_from_slice(hash);
                 }
             }
+            out.extend_from_slice(&self.schema_version.to_be_bytes());
+            out.extend_from_slice(&self.incarnation.to_be_bytes());
+            if matches!(self.action, TransactWriteAction::Update { .. })
+                != self.update_image.is_some()
+            {
+                return Err(Error::corruption("2pc update image mismatch"));
+            }
+            out.push(match self.max_item_bytes {
+                MAX_ITEM_BYTES => 0,
+                MAX_PLATFORM_ITEM_BYTES => 1,
+                _ => return Err(Error::corruption("invalid prepared item limit")),
+            });
+            write_opt_item(out, self.update_image.as_ref(), self.max_item_bytes)?;
             let act_len_pos = out.len();
             out.extend_from_slice(&[0u8; 4]);
             let act_start = out.len();
@@ -117,7 +151,7 @@ impl PreparedTxRecord {
         })
     }
 
-    /// Decodes a BLAKE3-sealed `GJTL01` 2PC prepared transaction lock record with strict bounds checks.
+    /// Decodes a BLAKE3-sealed `GJTL02` 2PC prepared transaction lock record with strict bounds checks.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         const MIN_BODY_BYTES: usize = 16 + 8 + 8 + 8 + 4 + 4 + 1 + 4;
         let body = verify_blake3_frame(bytes, LOCK_REC_MAGIC, MIN_BODY_BYTES)?;
@@ -139,12 +173,23 @@ impl PreparedTxRecord {
             _ => return Err(Error::corruption("invalid 2pc expected_old_hash flag")),
         };
 
+        let schema_version = cur.read_u64_be()?;
+        let incarnation = cur.read_u64_be()?;
+        let max_item_bytes = match cur.read_u8()? {
+            0 => MAX_ITEM_BYTES,
+            1 => MAX_PLATFORM_ITEM_BYTES,
+            _ => return Err(Error::corruption("invalid prepared item limit")),
+        };
+        let update_image = read_opt_item(&mut cur, max_item_bytes)?;
         let act_slice = read_bounded_slice(
             &mut cur,
             contracts::table::MAX_WIRE_FRAME_BYTES,
             "2pc action",
         )?;
         let action = decode_transact_action(act_slice)?;
+        if matches!(action, TransactWriteAction::Update { .. }) != update_image.is_some() {
+            return Err(Error::corruption("2pc update image mismatch"));
+        }
         cur.finish()?;
         Ok(Self {
             tx_id,
@@ -153,6 +198,10 @@ impl PreparedTxRecord {
             row_key,
             lock_key,
             action,
+            schema_version,
+            incarnation,
+            max_item_bytes,
+            update_image,
             expected_old_hash,
             expires_at_ms,
         })
@@ -356,7 +405,7 @@ fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>, max_item_bytes: usize)
             let item_start = out.len();
             encode_item_into_with_limit(doc, max_item_bytes, out)?;
             let len = u32::try_from(out.len() - item_start)
-                .map_err(|_| Error::InvalidArgument("CDC image exceeds u32".into()))?;
+                .map_err(|_| Error::InvalidArgument("item image exceeds u32".into()))?;
             out[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
         }
     }
@@ -374,16 +423,16 @@ fn read_opt_item(cur: &mut ByteCursor<'_>, max_item_bytes: usize) -> Result<Opti
                 max_item_bytes,
             )?))
         }
-        _ => Err(Error::corruption("invalid CDC opt tag")),
+        _ => Err(Error::corruption("invalid item image tag")),
     }
 }
 
 /// Computes an item's BLAKE3 hash from its encoded representation (for 2PC optimistic checks).
-pub fn hash_opt_item(item: Option<&Item>) -> Result<Option<[u8; 32]>> {
+pub fn hash_opt_item(item: Option<&Item>, max_item_bytes: usize) -> Result<Option<[u8; 32]>> {
     match item {
         None => Ok(None),
         Some(doc) => {
-            let encoded = encode_item_bytes(doc)?;
+            let encoded = encode_item_bytes_with_limit(doc, max_item_bytes)?;
             Ok(Some(*blake3::hash(&encoded).as_bytes()))
         }
     }

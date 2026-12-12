@@ -263,6 +263,7 @@ impl TableEngine {
         if next == *current {
             return Ok(next);
         }
+        self.ensure_no_prepared_rows(table_id)?;
         next.validate()?;
         let encoded = encode_table_schema(&next)?;
         let global_key = global_table_id_key(table_id)?;
@@ -316,6 +317,7 @@ impl TableEngine {
             let result = {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(table_id);
+                self.ensure_no_prepared_rows(table_id)?;
                 let local_schema_key = keys::meta_key(table_id, b"schema")?;
                 let snap = self.store.snapshot()?;
                 let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;

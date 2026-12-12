@@ -161,7 +161,7 @@ pub(super) fn abort_prepared_record_tx(
     if tx.value_equals(&rec.lock_key, expected_lock_holder)? {
         tx.delete(&rec.lock_key)?;
     }
-    tx.delete(rec_key)?;
+    PreparedTxRecord::delete_tx(tx, rec_key)?;
     tx.delete(&gc_prepare_key(
         rec.expires_at_ms,
         rec.tx_id,
@@ -304,15 +304,15 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                 let expected_lock_holder = encode_lock_holder(*tx_id, *partition_id);
                 tx.delete(gc_key)?;
                 if tx.with_value(&done_key, decode_done_marker)?.is_some() {
-                    if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+                    if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                         if tx.value_equals(&rec.lock_key, &expected_lock_holder)? {
                             tx.delete(&rec.lock_key)?;
                         }
-                        tx.delete(&rec_key)?;
+                        PreparedTxRecord::delete_tx(tx, &rec_key)?;
                     }
                     return Ok(true);
                 }
-                if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+                if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                     if now_ms < rec.expires_at_ms {
                         return Ok(false);
                     }
@@ -337,12 +337,12 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                 {
                     tx.delete(&done_key)?;
                     let rec_key = PreparedTxRecord::global_record_key(*tx_id, *partition_id)?;
-                    if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+                    if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                         let expected_lock_holder = encode_lock_holder(*tx_id, *partition_id);
                         if tx.value_equals(&rec.lock_key, &expected_lock_holder)? {
                             tx.delete(&rec.lock_key)?;
                         }
-                        tx.delete(&rec_key)?;
+                        PreparedTxRecord::delete_tx(tx, &rec_key)?;
                         tx.delete(&gc_prepare_key(rec.expires_at_ms, *tx_id, *partition_id)?)?;
                     }
                 }
