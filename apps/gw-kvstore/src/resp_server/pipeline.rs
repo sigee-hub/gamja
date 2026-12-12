@@ -112,12 +112,11 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
             batch.push(args);
         }
     }
-    let budget = conn
+    let mut remaining = conn
         .server
         .limits
         .max_output_buffer_bytes
-        .saturating_sub(conn.write_buf.len())
-        .max(1);
+        .saturating_sub(conn.write_buf.len());
     let version = conn.session.resp_version;
     let engine = Arc::clone(&conn.server.engine);
     let plane = Arc::clone(&conn.server.plane);
@@ -127,7 +126,6 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
         .executors
         .run(class, move || {
             let mut replies = Vec::new();
-            let mut reply_bytes = 0usize;
             let mut cmds = batch.into_iter();
             let mut initial_permit = Some(first_permit);
             for cmd in cmds.by_ref() {
@@ -136,12 +134,15 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
                     None => plane.try_acquire_post_auth(class),
                 };
                 let reply = match permit {
-                    Ok(_permit) => engine.execute(&mut session, &cmd),
-                    Err(rej) => resp_rejection_value(rej),
+                    Ok(_permit) => engine.execute_with_budget(&mut session, &cmd, &mut remaining),
+                    Err(rej) => {
+                        let reply = resp_rejection_value(rej);
+                        remaining = remaining.saturating_sub(encoded_len(&reply, version));
+                        reply
+                    }
                 };
-                reply_bytes = reply_bytes.saturating_add(encoded_len(&reply, version));
                 replies.push(reply);
-                if reply_bytes >= budget {
+                if remaining == 0 {
                     break;
                 }
             }

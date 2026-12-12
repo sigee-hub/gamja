@@ -12,7 +12,7 @@ use super::schema::{
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
-use crate::resp::{MAX_FRAME_BYTES, RespValue, RespVersion, encoded_len};
+use crate::resp::RespValue;
 
 /// `LPUSH key element [element ...]` / `RPUSH key element [element ...]`
 pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
@@ -123,7 +123,13 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
 }
 
 /// `LPOP key [count]` / `RPOP key [count]`
-pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
+pub(super) fn cmd_pop(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    left: bool,
+    budget: super::ReplyBudget,
+) -> RespValue {
     let cmd_name = if left { "LPOP" } else { "RPOP" };
     if args.is_empty() || args.len() > 2 {
         return arity_err(cmd_name);
@@ -150,17 +156,17 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             Ok(m) => m,
             Err(e) => return e,
         }) else {
-            return RespValue::Null;
+            return budget.empty(RespValue::Null);
         };
         if prev.kind != KeyType::List {
             return RespValue::error(ERR_WRONGTYPE);
         }
         if prev.len == 0 {
-            return RespValue::Null;
+            return budget.empty(RespValue::Null);
         }
 
         let pop_n = match multi_count {
-            Some(0) => return RespValue::Array(Vec::new()),
+            Some(0) => return budget.empty(RespValue::Array(Vec::new())),
             Some(n) => (n as u64).min(prev.len) as usize,
             None => 1,
         };
@@ -189,24 +195,41 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             .iter()
             .map(|&seq| schema::table_key(pk.clone(), schema::list_sk(meta.version, seq)))
             .collect();
-        let items = match engine.batch_get_chunked(&delete_keys) {
-            Ok(items) => items,
-            Err(e) => return e,
+        let mut attempt = super::ReplyBudget::new(
+            budget.remaining.min(crate::resp::MAX_FRAME_BYTES),
+            budget.version,
+        );
+        let header = if multi_count.is_some() {
+            super::aggregate_header_len(pop_n)
+        } else {
+            0
         };
         let mut by_sk = BTreeMap::new();
-        for mut item in items {
-            if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                (item.remove(ATTR_SK), item.remove(ATTR_VAL))
-            {
-                by_sk.insert(sk, Bytes::from(val));
+        let mut rest = delete_keys.as_slice();
+        while let Some(chunk) = attempt.next_batch(&mut rest) {
+            let items = match engine.batch_get_chunked(chunk) {
+                Ok(items) => items,
+                Err(e) => return e,
+            };
+            for mut item in items {
+                if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
+                    (item.remove(ATTR_SK), item.remove(ATTR_VAL))
+                {
+                    let value = RespValue::BulkString(Bytes::from(val));
+                    if attempt
+                        .charge(header, std::slice::from_ref(&value))
+                        .is_err()
+                    {
+                        return RespValue::error("ERR list pop exceeds response frame limit");
+                    }
+                    by_sk.insert(sk, value);
+                }
             }
         }
 
-        let mut values = seqs.into_iter().map(|seq| {
-            by_sk
-                .remove(&schema::list_sk(meta.version, seq))
-                .map(RespValue::BulkString)
-        });
+        let mut values = seqs
+            .into_iter()
+            .map(|seq| by_sk.remove(&schema::list_sk(meta.version, seq)));
         let response = if multi_count.is_some() {
             values.collect::<Option<Vec<_>>>().map(RespValue::Array)
         } else {
@@ -220,11 +243,6 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
                 Err(e) => return e,
             }
         };
-
-        // Arrays of bulk strings have identical framing in RESP2 and RESP3.
-        if encoded_len(&response, RespVersion::Resp2) > MAX_FRAME_BYTES {
-            return RespValue::error("ERR list pop exceeds response frame limit");
-        }
 
         let table_id = engine.table_id();
         let mut actions = Vec::with_capacity(action_count);
@@ -270,7 +288,12 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
 }
 
 /// `LRANGE key start stop`
-pub fn cmd_lrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_lrange(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+) -> RespValue {
     if args.len() != 3 {
         return arity_err("LRANGE");
     }
@@ -290,14 +313,14 @@ pub fn cmd_lrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         Ok(m) => m,
         Err(e) => return e,
     }) else {
-        return RespValue::Array(Vec::new());
+        return budget.empty(RespValue::Array(Vec::new()));
     };
     if meta.kind != KeyType::List {
         return RespValue::error(ERR_WRONGTYPE);
     }
 
     let Some((lo_idx, hi_idx)) = schema::normalize_range(start, stop, meta.len) else {
-        return RespValue::Array(Vec::new());
+        return budget.empty(RespValue::Array(Vec::new()));
     };
     let Some(lo_seq) = meta.head.checked_add(lo_idx as i64) else {
         return RespValue::error("ERR list sequence overflow");
@@ -308,19 +331,24 @@ pub fn cmd_lrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
     let lo_sk = schema::list_sk(meta.version, lo_seq);
     let hi_sk = schema::list_sk(meta.version, hi_seq);
 
-    let mut out = Vec::with_capacity(hi_idx - lo_idx + 1);
+    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
+        return e;
+    }
+    let mut out = Vec::new();
     let mut start_key = None;
     loop {
         let resp = match engine.query_pk(
             &pk,
             QuerySkFilter::Between(&lo_sk, &hi_sk),
-            MAX_QUERY_LIMIT,
+            budget.page_limit(MAX_QUERY_LIMIT),
             start_key,
         ) {
             Ok(r) => r,
             Err(e) => return e,
         };
-        append_list_page(&mut out, resp.items);
+        if let Err(e) = append_list_page(&mut out, resp.items, &mut budget) {
+            return e;
+        }
         match resp.last_evaluated_key {
             Some(lk) => start_key = Some(lk),
             None => break,
@@ -350,10 +378,15 @@ pub fn cmd_llen(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     RespValue::integer(meta.len as i64)
 }
 
-pub(super) fn append_list_page(out: &mut Vec<RespValue>, items: Vec<Item>) {
+pub(super) fn append_list_page(
+    out: &mut Vec<RespValue>,
+    items: Vec<Item>,
+    budget: &mut super::ReplyBudget,
+) -> Result<(), RespValue> {
     for mut item in items {
         if let Some(AttributeValue::B(val)) = item.remove(ATTR_VAL) {
-            out.push(RespValue::BulkString(Bytes::from(val)));
+            budget.push(out, RespValue::BulkString(Bytes::from(val)))?;
         }
     }
+    Ok(())
 }

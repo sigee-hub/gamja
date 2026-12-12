@@ -178,10 +178,7 @@ pub fn encoded_len(value: &RespValue, version: RespVersion) -> usize {
             RespVersion::Resp3 => bulk_len(4 + data.len()),
         },
         RespValue::Map(pairs) => {
-            let header = match version {
-                RespVersion::Resp2 => aggregate_header_len(pairs.len() * 2),
-                RespVersion::Resp3 => aggregate_header_len(pairs.len()),
-            };
+            let header = map_header_len(pairs.len(), version);
             header
                 + pairs
                     .iter()
@@ -210,8 +207,15 @@ const fn bulk_len(data_len: usize) -> usize {
     1 + decimal_len_usize(data_len) + 2 + data_len + 2
 }
 
+pub(crate) fn map_header_len(count: usize, version: RespVersion) -> usize {
+    aggregate_header_len(match version {
+        RespVersion::Resp2 => count.saturating_mul(2),
+        RespVersion::Resp3 => count,
+    })
+}
+
 /// `<tag><count>\r\n`
-const fn aggregate_header_len(count: usize) -> usize {
+pub(crate) const fn aggregate_header_len(count: usize) -> usize {
     1 + decimal_len_usize(count) + 2
 }
 

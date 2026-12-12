@@ -81,6 +81,11 @@ fn binary_rows_respect_item_size_preflight() {
 #[test]
 fn paged_replies_retain_every_payload_allocation_in_order() {
     let prefix = hash_prefix(7);
+    let mut hash_budget = crate::engine::ReplyBudget::new(
+        crate::resp::MAX_FRAME_BYTES,
+        crate::resp::RespVersion::Resp2,
+    );
+    let mut list_budget = hash_budget;
     let mut pairs = Vec::new();
     let mut list = Vec::new();
     let mut allocations = Vec::new();
@@ -92,12 +97,15 @@ fn paged_replies_retain_every_payload_allocation_in_order() {
             &mut pairs,
             vec![binary_item("p", hash_sk(7, &[page]).unwrap(), hash_value)],
             &prefix,
+            &mut hash_budget,
         )
         .unwrap();
         append_list_page(
             &mut list,
             vec![binary_item("p", list_sk(7, page.into()), list_value)],
-        );
+            &mut list_budget,
+        )
+        .unwrap();
     }
     assert_eq!(pairs.len(), allocations.len());
     assert_eq!(list.len(), allocations.len());
@@ -124,16 +132,22 @@ fn paged_replies_retain_every_payload_allocation_in_order() {
 #[test]
 fn malformed_rows_skip_missing_values_and_reject_invalid_hash_fields() {
     let prefix = hash_prefix(7);
+    let mut hash_budget = crate::engine::ReplyBudget::new(
+        crate::resp::MAX_FRAME_BYTES,
+        crate::resp::RespVersion::Resp2,
+    );
+    let mut list_budget = hash_budget;
     let mut pairs = Vec::new();
     let mut list = Vec::new();
-    append_hash_page(&mut pairs, vec![Item::new()], &prefix).unwrap();
-    append_list_page(&mut list, vec![Item::new()]);
+    append_hash_page(&mut pairs, vec![Item::new()], &prefix, &mut hash_budget).unwrap();
+    append_list_page(&mut list, vec![Item::new()], &mut list_budget).unwrap();
     assert!(list.is_empty() && pairs.is_empty());
     assert!(
         append_hash_page(
             &mut pairs,
             vec![binary_item("p", format!("{prefix}!"), vec![1])],
-            &prefix
+            &prefix,
+            &mut hash_budget
         )
         .is_err()
     );

@@ -434,3 +434,61 @@ async fn e2e_partial_unsubscribe_during_concurrent_delivery_is_ordered_and_bound
     drop(sub);
     stack.shutdown().await;
 }
+
+#[tokio::test]
+async fn pipeline_collection_respects_buffered_and_same_chunk_replies() {
+    use kvstore::{RespVersion, encoded_len};
+    let stack = LiveKvStoreStack::start().await;
+    let token = tenant_token(&stack, "tenant-budget", &stack.pod_a).await;
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let mut client = stack.connect_pod_a_tls().await;
+        assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+        if version == RespVersion::Resp3 {
+            assert!(matches!(
+                client.cmd(&["HELLO", "3"]).await,
+                RespValue::Map(_)
+            ));
+        }
+        assert_eq!(client.cmd(&["SET", "prior", "lead"]).await, RespValue::ok());
+        // PING is already buffered when the GET/MGET/GET chunk starts.
+        // Size the six-digit bulk payload against the default output mark.
+        let prefix = [RespValue::pong(), RespValue::bulk("lead")];
+        let collection =
+            |len| RespValue::Array(vec![RespValue::bulk("x".repeat(len)), RespValue::Null]);
+        let overhead = prefix
+            .iter()
+            .map(|v| encoded_len(v, version))
+            .sum::<usize>()
+            + encoded_len(&collection(100_000), version)
+            - 100_000;
+        for extra in [0, 1] {
+            let size = 256 * 1024 - overhead + extra;
+            assert_eq!(
+                client.cmd(&["SET", "payload", &"x".repeat(size)]).await,
+                RespValue::ok()
+            );
+            client
+                .write_pipeline(&[
+                    vec!["PING"],
+                    vec!["GET", "prior"],
+                    vec!["MGET", "payload", "absent"],
+                    vec!["GET", "prior"],
+                ])
+                .await;
+            for reply in &prefix {
+                assert_eq!(client.read_frame().await.as_ref(), Some(reply));
+            }
+            let expected = if extra == 0 {
+                collection(size)
+            } else {
+                RespValue::error("ERR collection exceeds response frame limit")
+            };
+            assert!(
+                client.read_frame().await == Some(expected),
+                "unexpected collection for {version:?}, extra={extra}"
+            );
+            assert_eq!(client.read_frame().await, Some(RespValue::bulk("lead")));
+            assert_eq!(client.cmd(&["PING", "done"]).await, RespValue::bulk("done"));
+        }
+    }
+}

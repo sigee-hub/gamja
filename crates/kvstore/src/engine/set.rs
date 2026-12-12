@@ -272,7 +272,12 @@ fn srem_chunk(
 }
 
 /// `SMEMBERS key`
-pub fn cmd_smembers(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_smembers(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+) -> RespValue {
     if args.len() != 1 {
         return arity_err("SMEMBERS");
     }
@@ -284,28 +289,33 @@ pub fn cmd_smembers(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespVal
         Ok(m) => m,
         Err(e) => return e,
     }) else {
-        return RespValue::Set(Vec::new());
+        return budget.empty(RespValue::Set(Vec::new()));
     };
     if meta.kind != KeyType::Set {
         return RespValue::error(ERR_WRONGTYPE);
     }
 
     let prefix = schema::set_prefix(meta.version);
+    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
+        return e;
+    }
     let mut out = Vec::new();
     let mut start_key = None;
     loop {
         let resp = match engine.query_pk(
             &pk,
             QuerySkFilter::BeginsWith(&prefix),
-            MAX_QUERY_LIMIT,
+            budget.page_limit(MAX_QUERY_LIMIT),
             start_key,
         ) {
             Ok(r) => r,
             Err(e) => return e,
         };
-        for item in resp.items {
-            if let Some(AttributeValue::B(member)) = item.get(ATTR_MEMBER) {
-                out.push(RespValue::BulkString(Bytes::from(member.clone())));
+        for mut item in resp.items {
+            if let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER)
+                && let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member)))
+            {
+                return e;
             }
         }
         match resp.last_evaluated_key {

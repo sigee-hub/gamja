@@ -321,7 +321,12 @@ pub fn cmd_type(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 /// Emits standard numeric (`u64`) wire cursors that distinguish every continuation state
 /// (including continuing after an empty key `""` vs starting a stripe) and performs
 /// lossless raw-byte glob matching for binary keys.
-pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_scan(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+) -> RespValue {
     if args.is_empty() {
         return arity_err("SCAN");
     }
@@ -369,20 +374,20 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     let now = engine.now_ms();
     let mut results = Vec::new();
     let mut pages_queried = 0usize;
-    let next_cursor: String;
-
-    loop {
-        if stripe >= KEYSPACE_STRIPES {
-            next_cursor = "0".to_owned();
-            break;
-        }
+    // Reserve the outer array and shortest cursor. The nested array grows
+    // through push(), and a continuation can require extra cursor digits.
+    let terminal = RespValue::bulk("0");
+    if let Err(e) = budget.reserve_scan_frame(&terminal) {
+        return e;
+    }
+    while stripe < KEYSPACE_STRIPES {
         let pk = match schema::stripe_pk(ks, stripe) {
             Ok(pk) => pk,
             Err(e) => return e,
         };
         let exclusive_start = start_sk.take().map(|sk| schema::table_key(pk.clone(), sk));
         let remaining = count.saturating_sub(results.len()).max(1);
-        let page_limit = remaining.min(MAX_QUERY_LIMIT);
+        let page_limit = budget.page_limit(remaining.min(MAX_QUERY_LIMIT));
 
         let resp = match engine.query_pk(&pk, QuerySkFilter::All, page_limit, exclusive_start) {
             Ok(r) => r,
@@ -390,16 +395,16 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         };
         pages_queried += 1;
 
-        for item in &resp.items {
-            let exp_ms = match schema::get_u64_attr(item, ATTR_EXP_MS) {
+        for mut item in resp.items {
+            let exp_ms = match schema::get_u64_attr(&item, ATTR_EXP_MS) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
             if !schema::is_live(exp_ms, now) {
                 continue;
             }
-            let raw_key = match item.get(ATTR_RAW_KEY) {
-                Some(AttributeValue::B(b)) => b.clone(),
+            let raw_key = match item.remove(ATTR_RAW_KEY) {
+                Some(AttributeValue::B(b)) => b,
                 _ => match item.get(ATTR_SK) {
                     Some(AttributeValue::S(sk)) => match schema::decode_key_bytes(sk) {
                         Ok(b) => b,
@@ -413,50 +418,42 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             {
                 continue;
             }
-            results.push(RespValue::BulkString(Bytes::from(raw_key)));
+            if let Err(e) = budget.push(&mut results, RespValue::BulkString(Bytes::from(raw_key))) {
+                return e;
+            }
         }
 
         if let Some(last_key) = resp.last_evaluated_key {
-            let last_sk = match last_key.sk {
+            start_sk = Some(match last_key.sk {
                 Some(KeyScalar::String(s)) => s,
                 _ => String::new(),
-            };
-            if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
-                let token = engine.allocate_scan_cursor(
-                    ks,
-                    ScanCursorState {
-                        stripe,
-                        resume_after_sk: Some(last_sk),
-                    },
-                );
-                next_cursor = token.to_string();
-                break;
-            }
-            start_sk = Some(last_sk);
+            });
         } else {
             stripe += 1;
-            if stripe >= KEYSPACE_STRIPES {
-                next_cursor = "0".to_owned();
-                break;
-            }
-            if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
-                let token = engine.allocate_scan_cursor(
-                    ks,
-                    ScanCursorState {
-                        stripe,
-                        resume_after_sk: None,
-                    },
-                );
-                next_cursor = token.to_string();
-                break;
-            }
+        }
+        if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
+            break;
         }
     }
 
-    RespValue::Array(vec![
-        RespValue::bulk(next_cursor),
-        RespValue::Array(results),
-    ])
+    let cursor = if stripe < KEYSPACE_STRIPES {
+        let token = engine.next_scan_token();
+        let cursor = RespValue::bulk(token.to_string());
+        if let Err(e) = budget.replace_scan_cursor(&terminal, &cursor, results.len()) {
+            return e;
+        }
+        engine.scan_cursors.insert(
+            (ks.clone(), token),
+            ScanCursorState {
+                stripe,
+                resume_after_sk: start_sk,
+            },
+        );
+        cursor
+    } else {
+        terminal
+    };
+    RespValue::Array(vec![cursor, RespValue::Array(results)])
 }
 
 fn parse_scan_cursor(

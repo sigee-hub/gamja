@@ -364,11 +364,11 @@ fn zrem_chunk(
 ///
 /// Uses the ordered `ZS:` index (where lowercase hex member tie-breaking preserves exact
 /// raw-byte order) and retrieves only the pages needed for the requested `[lo..=hi]` ranks.
-pub fn cmd_zrange(
+pub(super) fn cmd_zrange(
     engine: &KvEngine,
     ks: &Keyspace,
     args: &[Bytes],
-    resp_version: RespVersion,
+    mut budget: super::ReplyBudget,
 ) -> RespValue {
     if args.len() < 3 || args.len() > 4 {
         return arity_err("ZRANGE");
@@ -398,13 +398,13 @@ pub fn cmd_zrange(
         Ok(m) => m,
         Err(e) => return e,
     }) else {
-        return RespValue::Array(Vec::new());
+        return budget.empty(RespValue::Array(Vec::new()));
     };
     if meta.kind != KeyType::ZSet {
         return RespValue::error(ERR_WRONGTYPE);
     }
     let Some((lo, hi)) = schema::normalize_range(start, stop, meta.len) else {
-        return RespValue::Array(Vec::new());
+        return budget.empty(RespValue::Array(Vec::new()));
     };
 
     let total_len = meta.len as usize;
@@ -417,12 +417,15 @@ pub fn cmd_zrange(
     };
     let need_total = target_hi + 1;
 
-    let mut entries: Vec<(Bytes, f64)> = Vec::with_capacity(hi - lo + 1);
+    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
+        return e;
+    }
+    let mut out = Vec::new();
     let mut seen = 0usize;
     let mut start_key = None;
 
     while seen < need_total {
-        let page_limit = (need_total - seen).min(MAX_QUERY_LIMIT);
+        let page_limit = (need_total - seen).min(budget.page_limit(MAX_QUERY_LIMIT));
         let resp = match engine.query_pk_dir(
             &pk,
             QuerySkFilter::BeginsWith(&prefix),
@@ -436,12 +439,20 @@ pub fn cmd_zrange(
         if resp.items.is_empty() {
             break;
         }
-        for item in resp.items {
+        for mut item in resp.items {
             if let (Some(AttributeValue::B(member)), Some(score)) =
-                (item.get(ATTR_MEMBER), decode_score(&item))
+                (item.remove(ATTR_MEMBER), decode_score(&item))
             {
-                if seen >= target_lo && seen <= target_hi {
-                    entries.push((Bytes::from(member.clone()), score));
+                if seen >= target_lo {
+                    let member = RespValue::BulkString(Bytes::from(member));
+                    if with_scores {
+                        let pair = [member, RespValue::Double(score)];
+                        if let Err(e) = budget.push_scored(&mut out, pair) {
+                            return e;
+                        }
+                    } else if let Err(e) = budget.push(&mut out, member) {
+                        return e;
+                    }
                 }
                 seen += 1;
                 if seen >= need_total {
@@ -456,30 +467,11 @@ pub fn cmd_zrange(
     }
 
     if from_back {
-        entries.reverse();
-    }
-
-    let mut out = Vec::with_capacity(if with_scores && resp_version == RespVersion::Resp2 {
-        entries.len() * 2
-    } else {
-        entries.len()
-    });
-    for (member, score) in entries {
-        if with_scores {
-            match resp_version {
-                RespVersion::Resp2 => {
-                    out.push(RespValue::BulkString(member));
-                    out.push(RespValue::Double(score));
-                }
-                RespVersion::Resp3 => {
-                    out.push(RespValue::Array(vec![
-                        RespValue::BulkString(member),
-                        RespValue::Double(score),
-                    ]));
-                }
+        out.reverse();
+        if with_scores && budget.version == RespVersion::Resp2 {
+            for pair in out.as_chunks_mut::<2>().0 {
+                pair.swap(0, 1);
             }
-        } else {
-            out.push(RespValue::BulkString(member));
         }
     }
     RespValue::Array(out)
