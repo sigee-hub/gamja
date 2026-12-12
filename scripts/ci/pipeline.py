@@ -135,7 +135,7 @@ MOLD_CACHE_PATH = "${{ runner.temp }}/" + MOLD_ARCHIVE
 MOLD_CACHE_KEY = f"mold-archive-v{MOLD_VERSION}-{MOLD_SHA256}-" + "${{ runner.os }}-${{ runner.arch }}"
 MOLD_INSTALL_STEP = "python3 scripts/ci/pipeline.py install-mold"
 # Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
-SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
+SCOPE_PR = 'python3 scripts/ci/affected.py ci-scope --base "$CI_BASE_SHA"'
 SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
 LINT_CLIPPY_CMD = f'cmds+=(--cmd "clippy=cargo clippy --locked --profile {CI_CARGO_PROFILE} ${{CLIPPY_SCOPE}} --all-targets -- -D warnings")'
 LINT_WORKSPACE_HACK_CMD = "--cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'"
@@ -1188,7 +1188,9 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml `web` must run `bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui`")
     if ci_yml_text.count("scripts/ci/affected.py ci-scope") != 2 or "git diff" in build or "git diff" in test:
         errors.append("ci.yml must compute affected scope once, in lint")
-    fmt = "if: steps.scope.outputs.active == 'true'\n        run: cargo fmt --all --check"
+    fmt = "cargo fmt --all --check"
+    if 'cargo fmt "${packages[@]}" --check' not in lint:
+        errors.append("lint must format selected packages")
     if not (0 <= lint.find(SCOPE_FULL) < lint.find(fmt) < lint.find("bash scripts/ci/dag.sh")):
         errors.append("ci.yml lint must format active changes before the fan-out")
     for needle in (
@@ -1208,7 +1210,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must run `{needle}`")
-    if "git diff" in lint or "steps.scope.outputs.active" in lint.partition("    steps:")[2].replace(fmt, ""):
+    if "git diff" in lint or "steps.scope.outputs.active" in lint.partition("    steps:")[2]:
         errors.append("ci.yml lint fan-out must gate on steps.scope.outputs.lint")
     for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
         if token in lint:
@@ -1230,14 +1232,16 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     # No serial tail (#976): the console audit and Compose smoke run inside the one fan-out step.
     fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "pipeline.py parallel" in step]
     # The regression suite (which also checks manifest drift) needs Cargo's fetched
-    # graph. It belongs in the existing unconditional fan-out, not a test archive job
+    # graph. It belongs in the manifest fan-out, not a test archive job
     # or another serial step along the build critical path.
     fanout = fanouts[0] if len(fanouts) == 1 else ""
-    command_array = re.search(r"^          cmds=\(\n(.*?)^          \)$", fanout, re.MULTILINE | re.DOTALL)
+    command_array = re.search(r"^          dag_cmds=\(\n(.*?)^          \)$", fanout, re.MULTILINE | re.DOTALL)
     fetch = re.search(r"^          cargo fetch --locked$", fanout, re.MULTILINE)
     parallel = re.search(r'^          python3 scripts/ci/pipeline\.py parallel "\$\{cmds\[@\]\}"$', fanout, re.MULTILINE)
     if (not command_array or not fetch or not parallel
             or f"            {LINT_WORKSPACE_HACK_CMD}" not in command_array.group(1).splitlines()
+            or 'if [[ "$RUN_DAG" == true ]]; then' not in fanout
+            or 'cmds+=("${dag_cmds[@]}")' not in fanout
             or not fetch.end() < command_array.start() < command_array.end() < parallel.start()
             or "        if: steps.scope.outputs.lint == 'true'" not in fanout.splitlines()
             or "continue-on-error:" in fanout
@@ -1470,10 +1474,17 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_revision(scope: dict[str, Any]) -> None:
+    for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
+        if scope[key] != os.environ.get(env, ""):
+            raise SystemExit(f"Stale scope for {key}")
+
+
 def load_shard_plan(path: pathlib.Path, job: int) -> dict[str, Any]:
     """The plan the `build` job cut test (job)'s archive from (`build-archive` writes it into
     every shard as PLAN_FILE). Test jobs run it as shipped and never re-derive the LPT plan."""
     plan = json.loads(path.read_text(encoding="utf-8"))
+    verify_revision(plan["scope"])
     if plan.get("job") != job or len(plan.get("assignments", [])) != TEST_JOBS:
         raise SystemExit(f"{path}: shard plan is for test ({plan.get('job')}), not test ({job})")
     return plan
@@ -1495,6 +1506,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     out = {
         "units": " ".join(units),
         "has_deploy": str(DEPLOY_UNIT in units).lower(),
+        "has_helm": str(DEPLOY_UNIT in units and
+                        (not args.plan_file or "helm" in plan["scope"]["deploy_checks"])).lower(),
         "has_metrics": str(METRICS_UNIT in units).lower(),
         "load_secs": str(plan["loads_secs"][args.job - 1]),
     }
@@ -1600,6 +1613,7 @@ class JobRunner:
         *, forbid_compile: bool = False,
     ) -> int:
         cpu0, t0 = read_proc_stat(), time.monotonic()
+        print(f"[{name}] argv={json.dumps(cmd)}", flush=True)
         rc = _run_prefixed(name, cmd, env, cwd, stdout_path, forbid_compile=forbid_compile)
         cpu, iowait = cpu_delta(cpu0, read_proc_stat())
         rec = {"phase": name, "secs": round(time.monotonic() - t0, 1), "cpu_pct": cpu, "iowait_pct": iowait, "exit_code": rc}
@@ -1624,12 +1638,10 @@ def parse_junit_by_package(junit_path: pathlib.Path) -> dict[str, float]:
 
 def listed_test_ids(list_json_path: pathlib.Path) -> set[str]:
     """Test IDs (`<binary-id> <test name>`) that match the filters in a `nextest list` JSON."""
-    if not list_json_path.is_file():
-        return set()
-    data = json.loads(list_json_path.read_text(encoding="utf-8") or "{}")
+    data = json.loads(list_json_path.read_text(encoding="utf-8"))
     return {
         f"{binary_id} {name}"
-        for binary_id, suite in data.get("rust-suites", {}).items()
+        for binary_id, suite in data["rust-suites"].items()
         for name, case in suite.get("testcases", {}).items()
         if case.get("filter-match", {}).get("status") == "matches"
     }
@@ -1713,6 +1725,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     runner = JobRunner()
     cpu0, t0 = read_proc_stat(), time.monotonic()
     scope = json.loads(args.scope)
+    verify_revision(scope)
     timings = scoped_timings(load_timings(pathlib.Path(args.timings)), scope)
     plan = plan_test_jobs(timings)
     packages = set(scope["test_packages"])
@@ -1742,6 +1755,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     work.mkdir(parents=True, exist_ok=True)
     binaries_json = work / "binaries.json"
     specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged)) for units in plan["assignments"]]
+    print(f"archive selection={json.dumps(specs)}", flush=True)
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
     failed: list[str] = []
     proof: list[str] = []
@@ -1850,8 +1864,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     scope = plan["scope"]
     units = plan["assignments"][args.job - 1]
     if not units:
-        print(f"test ({args.job}): not in scope")
-        return 0
+        raise SystemExit(f"test ({args.job}): unexpected empty shard")
     if set(units).intersection(FIXED_UNITS) and "GAMJA_TEST_FAST_SYNC" in os.environ:
         raise SystemExit("deploy and metrics require GAMJA_TEST_FAST_SYNC unset")
     packages = sorted(u for u in units if unit_package(u) is not None and unit_partition(u) is None)
@@ -1933,6 +1946,8 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
             for profile, sync in (("fast", "1"), ("durability", "0")):
+                if not listing[f"{profile} {name}"]:
+                    continue
                 tmpdir = temp / f"gamja-{profile}"
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 tmpdir.mkdir(parents=True)
@@ -1956,12 +1971,19 @@ def cmd_run_job(args: argparse.Namespace) -> int:
 
     def deploy_chain() -> int:
         env = {**base_env, "GAMJA_BIN_DIR": str(bin_dir)}
-        for name, cmd in (
+        components = scope["deploy_checks"]
+        if components not in (["helm"], ["docker"], ["docker", "helm"]):
+            raise SystemExit("Invalid deploy scope")
+        checks = [
             ("run.sh --help", ["bash", "scripts/ci/run.sh", "--help"]),
             ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_pipeline.py"]),
-            ("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]),
-            ("deploy render", ["python3", "scripts/ci/deploy.py", "--binaries", ",".join(scope["deploy_binaries"])]),
-        ):
+        ] if scope["full"] else []
+        if "docker" in components:
+            checks.append(("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]))
+        checks.append(("deploy render", ["python3", "scripts/ci/deploy.py",
+                                         *(components if len(components) == 1 else []),
+                                         "--binaries", ",".join(scope["deploy_binaries"])]))
+        for name, cmd in checks:
             rc = runner.phase(f"deploy: {name}", cmd, env=env)
             if rc != 0:
                 return rc

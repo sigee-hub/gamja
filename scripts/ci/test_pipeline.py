@@ -442,7 +442,7 @@ class ShardArchiveTests(unittest.TestCase):
         plan = pipeline.plan_test_jobs(_workspace_timings())
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "plan.json"
-            path.write_text(json.dumps({"job": 2, **plan}), encoding="utf-8")
+            path.write_text(json.dumps({"job": 2, "scope": pipeline.affected.ci_scope([], pipeline.workspace_metadata()), **plan}), encoding="utf-8")
             self.assertEqual(pipeline.load_shard_plan(path, 2)["assignments"], plan["assignments"])
             with self.assertRaises(SystemExit):
                 pipeline.load_shard_plan(path, 3)
@@ -455,6 +455,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(counts["test"], pipeline.TEST_JOBS)
         self.assertEqual(sum(counts.values()), pipeline.PR_JOB_CAP)
 
+    @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
     def test_scope_graph_and_gate(self) -> None:
         metadata = pipeline.workspace_metadata(pipeline.REPO_ROOT)
         affected = pipeline.affected
@@ -469,7 +470,7 @@ class WorkflowTests(unittest.TestCase):
 
         for paths, main, has_web, has_build in (
             ([backend], False, False, True), ([web], False, True, True),
-            ([backend, web], False, True, True), ([], False, False, False),
+            ([backend, web], False, True, True), (["README.md"], False, False, False),
             (["unknown/path"], False, True, True), ([], True, True, True),
             ([affected.CONSOLE_AUDIT_SCRIPT], False, True, False),
             (["crates/dashboard/web/vite.config.ts"], False, True, True),
@@ -493,6 +494,10 @@ class WorkflowTests(unittest.TestCase):
                 results["lint"]["outputs"] = outputs
                 results["build"]["outputs"] = {"active_jobs": json.dumps(active, separators=(",", ":"))}
                 verify(results)
+                for key in ("base_sha", "head_sha", "revision"):
+                    stale = outputs | {"scope": json.dumps(scope | {key: "stale"})}
+                    with self.assertRaises(SystemExit):
+                        verify(results | {"lint": {"result": "success", "outputs": stale}})
                 for job in results:
                     for status in ("cancelled", "failure", "skipped", "success"):
                         if status != results[job]["result"]:
@@ -1164,6 +1169,7 @@ class ExecutionTests(unittest.TestCase):
             return 3 if name == fail_phase else 0
 
         scope = {
+            **pipeline.affected.ci_scope([], pipeline.workspace_metadata(), full=True),
             "build_packages": [] if fixed_only else ["pool", "big"] + (["bench"] if hotpath else []),
             "deploy_binaries": [] if fixed_only else ["gamja-gw-sqs"],
             "metrics_binaries": [] if fixed_only else ["gamja-gw-sqs"],
@@ -1177,7 +1183,7 @@ class ExecutionTests(unittest.TestCase):
                 mock.patch.object(pipeline, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
                 mock.patch.object(pipeline, "runner_cpus", return_value=4), \
                 mock.patch.object(pipeline, "partition_errors", return_value=[]), \
-                mock.patch.object(pipeline, "listed_test_ids", return_value=set()), \
+                mock.patch.object(pipeline, "listed_test_ids", return_value={"selected"}), \
                 mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
                 mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": "", "RUSTC_WRAPPER": "sccache"}):
             report_out = pathlib.Path(tmp) / "report.json"
