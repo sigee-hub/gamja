@@ -77,6 +77,31 @@ impl RunningServer {
             .map_err(|_| Error::ResourceExhausted("authority listener failed".into()))?
     }
 }
+#[derive(Clone, Copy)]
+enum BufferedRoute {
+    Auth,
+    #[cfg(feature = "scim-admin")]
+    Scim,
+}
+
+impl BufferedRoute {
+    fn classify(_path: &str) -> Self {
+        #[cfg(feature = "scim-admin")]
+        if _path.starts_with("/scim/v2/") {
+            return Self::Scim;
+        }
+        Self::Auth
+    }
+
+    fn denial(self, status: u16, detail: &'static str) -> Response<Full<Bytes>> {
+        match self {
+            Self::Auth => text(status, detail),
+            #[cfg(feature = "scim-admin")]
+            Self::Scim => Authority::scim_denial(status, detail),
+        }
+    }
+}
+
 impl Authority {
     pub async fn serve(self: Arc<Self>, address: SocketAddr) -> Result<RunningServer> {
         self.serve_with_shutdown_timeout(address, Duration::from_secs(10))
@@ -162,10 +187,10 @@ impl Authority {
         request: Request<Incoming>,
         transport: FrontDoorTransport,
     ) -> HttpReply {
-        let timeout = Self::request_timeout(request.uri().path());
-        tokio::time::timeout(timeout, self.handle(request, transport))
-            .await
-            .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
+        if is_dav_path(request.uri().path()) {
+            return self.handle_dav_request(request, transport).await;
+        }
+        boxed_reply(self.handle_buffered(request, transport).await)
     }
 
     /// Serve one WebDAV protocol request (`/dav` and descendants) for an embedding WebDAV gateway:
@@ -192,17 +217,7 @@ impl Authority {
         request: Request<Full<Bytes>>,
         transport: FrontDoorTransport,
     ) -> Response<Full<Bytes>> {
-        let timeout = Self::request_timeout(request.uri().path());
-        tokio::time::timeout(timeout, self.handle_buffered(request, transport))
-            .await
-            .unwrap_or_else(|_| text(503, "request deadline exceeded"))
-    }
-
-    async fn handle(&self, request: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
-        if is_dav_path(request.uri().path()) {
-            return self.dav_response(request, transport).await;
-        }
-        boxed_reply(self.handle_buffered(request, transport).await)
+        self.handle_buffered(request, transport).await
     }
 
     async fn handle_buffered<B>(
@@ -214,20 +229,45 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        let path = request.uri().path();
+        let route = BufferedRoute::classify(path);
+        tokio::time::timeout(
+            Self::request_timeout(path),
+            self.dispatch_buffered(request, transport, route),
+        )
+        .await
+        .unwrap_or_else(|_| route.denial(503, "request deadline exceeded"))
+    }
+
+    async fn dispatch_buffered<B>(
+        &self,
+        request: Request<B>,
+        transport: FrontDoorTransport,
+        route: BufferedRoute,
+    ) -> Response<Full<Bytes>>
+    where
+        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let Ok(_permit) = self.http_slots.clone().try_acquire_owned() else {
-            return text(503, "busy");
+            return route.denial(503, "busy");
         };
         let Ok(transport) = transport.require_https_or_loopback(true) else {
-            return text(403, "untrusted transport");
+            return route.denial(403, "untrusted transport");
         };
         let peer = transport
             .source_ip
             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        match self.route(request, peer).await {
+        let result = match route {
+            BufferedRoute::Auth => self.route(request, peer).await,
+            #[cfg(feature = "scim-admin")]
+            BufferedRoute::Scim => self.handle_scim_http(request).await,
+        };
+        match result {
             Ok(response) => response,
             Err(error) => {
                 let (status, message) = gateway_denial(&error);
-                text(status, message)
+                route.denial(status, message)
             }
         }
     }
@@ -239,10 +279,6 @@ impl Authority {
     {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
-        #[cfg(feature = "scim-admin")]
-        if path.starts_with("/scim/v2/") {
-            return self.handle_scim_http(&method, &path, request).await;
-        }
         let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
             .unwrap_or_default();
         let pending = request_cookie(&request, "gamja_oidc_pending").unwrap_or_default();
@@ -282,28 +318,25 @@ impl Authority {
     }
 
     #[cfg(feature = "scim-admin")]
-    async fn handle_scim_http<B>(
-        &self,
-        method: &http::Method,
-        path: &str,
-        request: Request<B>,
-    ) -> Result<Response<Full<Bytes>>>
+    async fn handle_scim_http<B>(&self, request: Request<B>) -> Result<Response<Full<Bytes>>>
     where
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        let method = request.method().clone();
+        let path = request.uri().path().to_owned();
         let auth_header =
             front_door::single_header(request.headers(), "authorization").map(str::to_owned);
         let query = request.uri().query().unwrap_or("").to_owned();
         let body_bytes = if matches!(
-            *method,
+            method,
             http::Method::POST | http::Method::PUT | http::Method::PATCH
         ) {
             body(request).await?
         } else {
             Bytes::new()
         };
-        self.handle_scim(method, path, &query, auth_header.as_deref(), &body_bytes)
+        self.handle_scim(&method, &path, &query, auth_header.as_deref(), &body_bytes)
             .await
     }
 }

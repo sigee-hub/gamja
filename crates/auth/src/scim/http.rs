@@ -121,20 +121,43 @@ pub(super) fn scim_json(status: u16, value: &impl Serialize) -> Result<Response<
 }
 
 #[cfg(any(feature = "scim-admin", test))]
-pub(super) fn scim_error(
-    status: u16,
-    scim_type: &str,
-    detail: &str,
-) -> Result<Response<Full<Bytes>>> {
-    scim_json(
-        status,
-        &serde_json::json!({
+pub(super) enum ScimError {
+    DuplicateUser,
+    DuplicateGroup,
+    #[cfg(feature = "scim-admin")]
+    Denial(u16, &'static str),
+}
+
+#[cfg(feature = "scim-admin")]
+impl crate::Authority {
+    pub(crate) fn scim_denial(status: u16, detail: &'static str) -> Response<Full<Bytes>> {
+        ScimError::Denial(status, detail).response()
+    }
+}
+
+#[cfg(any(feature = "scim-admin", test))]
+impl ScimError {
+    pub(super) fn response(self) -> Response<Full<Bytes>> {
+        let (status, detail, scim_type) = match self {
+            Self::DuplicateUser => (409, "userName already provisioned", Some("uniqueness")),
+            Self::DuplicateGroup => (409, "displayName already provisioned", Some("uniqueness")),
+            #[cfg(feature = "scim-admin")]
+            Self::Denial(status, detail) => (status, detail, None),
+        };
+        let mut body = serde_json::json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
-            "scimType": scim_type,
             "detail": detail,
             "status": status.to_string(),
-        }),
-    )
+        });
+        if let Some(kind) = scim_type {
+            body["scimType"] = kind.into();
+        }
+        bytes_response(
+            status,
+            Some(SCIM_CONTENT_TYPE),
+            Bytes::from(body.to_string()),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -193,8 +216,7 @@ mod tests {
             serde_json::from_slice(&read_body(created).await).expect("valid created JSON");
         assert_eq!(created_body["id"], "u-1");
 
-        let err = scim_error(409, "uniqueness", "userName already provisioned")
-            .expect("409 SCIM error response");
+        let err = ScimError::DuplicateUser.response();
         assert_eq!(err.status(), http::StatusCode::CONFLICT);
         assert_eq!(
             err.headers().get(http::header::CONTENT_TYPE),
@@ -252,5 +274,182 @@ mod tests {
             matches!(err, Error::Backend(_)),
             "expected Backend error, got {err:?}"
         );
+    }
+    #[cfg(feature = "scim-admin")]
+    mod dispatcher {
+        use super::*;
+        use crate::{
+            Authority, ScimConfig,
+            http::front_door::FrontDoorTransport,
+            test_support::{CountingMemTable, loopback_cfg},
+        };
+        use hyper::{Method, Request};
+        use serde_json::{Value, json};
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            sync::{Arc, atomic::Ordering},
+        };
+
+        const TOKEN: &str = "fixture-provisioner-secret";
+        const LOCAL: FrontDoorTransport =
+            FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        async fn fixture() -> (Arc<Authority>, Arc<CountingMemTable>) {
+            let table = Arc::new(CountingMemTable::default());
+            let mut cfg = loopback_cfg();
+            cfg.providers.scim = ScimConfig {
+                enabled: true,
+                static_bearer_token: Some(zeroize::Zeroizing::new(TOKEN.into())),
+                ..ScimConfig::new()
+            };
+            let auth = Authority::new(table.into_client(), cfg)
+                .await
+                .expect("authority");
+            (auth, table)
+        }
+
+        fn request(method: Method, path: &str, body: impl Into<Bytes>) -> Request<Full<Bytes>> {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Full::new(body.into()))
+                .expect("request")
+        }
+
+        async fn check(response: Response<Full<Bytes>>, status: u16, detail: &str) {
+            assert_eq!(response.status().as_u16(), status);
+            assert_security_headers(response.headers());
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/scim+json; charset=utf-8"
+            );
+            assert!(!response.headers().contains_key("www-authenticate"));
+            assert!(!response.headers().contains_key("retry-after"));
+            let mut expected = json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                "status": status.to_string(),
+                "detail": detail,
+            });
+            if status == 409 {
+                expected["scimType"] = json!("uniqueness");
+            }
+            let actual: Value =
+                serde_json::from_slice(&read_body(response).await).expect("error JSON");
+            assert_eq!(actual, expected);
+        }
+
+        #[tokio::test]
+        async fn guard_order_and_non_scim_framing() {
+            let (auth, _) = fixture().await;
+            for path in ["/scim/v2/Users", "/scim/v2/Groups"] {
+                let oversized = || request(Method::POST, path, vec![0; 65537]);
+                let slots = auth
+                    .http_slots
+                    .try_acquire_many(auth.http_slots.available_permits() as u32)
+                    .expect("reserve admission");
+                check(
+                    auth.handle_buffered_http_request(oversized(), FrontDoorTransport::default())
+                        .await,
+                    503,
+                    "busy",
+                )
+                .await;
+                drop(slots);
+                check(
+                    auth.handle_buffered_http_request(oversized(), FrontDoorTransport::default())
+                        .await,
+                    403,
+                    "untrusted transport",
+                )
+                .await;
+                check(
+                    auth.handle_buffered_http_request(oversized(), LOCAL).await,
+                    400,
+                    "request denied",
+                )
+                .await;
+                let mut denied = request(Method::POST, path, "private malformed input");
+                denied.headers_mut().remove("authorization");
+                check(
+                    auth.handle_buffered_http_request(denied, LOCAL).await,
+                    401,
+                    "request denied",
+                )
+                .await;
+            }
+            let control = request(Method::GET, "/auth/v1/static-keys", "");
+            let response = auth
+                .handle_buffered_http_request(control, FrontDoorTransport::default())
+                .await;
+            assert_eq!(response.status(), 403);
+            assert!(!response.headers().contains_key("content-type"));
+            assert_eq!(read_body(response).await, "untrusted transport");
+        }
+
+        #[tokio::test]
+        async fn resources_preserve_success_and_redact_failures() {
+            let (auth, table) = fixture().await;
+            let send = async |method, path: &str, body: &str| {
+                auth.handle_buffered_http_request(request(method, path, body.to_owned()), LOCAL)
+                    .await
+            };
+            for (path, field) in [
+                ("/scim/v2/Users", "userName"),
+                ("/scim/v2/Groups", "displayName"),
+            ] {
+                check(
+                    send(Method::GET, &format!("{path}?a=1&a=2"), "").await,
+                    400,
+                    "request denied",
+                )
+                .await;
+                check(
+                    send(Method::POST, path, "private payload").await,
+                    400,
+                    "request denied",
+                )
+                .await;
+                check(
+                    send(Method::GET, &format!("{path}/missing"), "").await,
+                    404,
+                    "request denied",
+                )
+                .await;
+                let name = "custom-larch-7402";
+                let body = json!({(field): name}).to_string();
+                table.fail_next_write.store(true, Ordering::Release);
+                check(
+                    send(Method::POST, path, &body).await,
+                    503,
+                    "service unavailable",
+                )
+                .await;
+                let created = send(Method::POST, path, &body).await;
+                assert_eq!(created.status(), 201);
+                assert_eq!(created.headers()["content-type"], SCIM_CONTENT_TYPE);
+                let resource: Value =
+                    serde_json::from_slice(&read_body(created).await).expect("created resource");
+                assert_eq!(resource[field], name);
+                let id = resource["id"].as_str().expect("resource id");
+                check(
+                    send(Method::POST, path, &body).await,
+                    409,
+                    &format!("{field} already provisioned"),
+                )
+                .await;
+                check(
+                    send(
+                        Method::PATCH,
+                        &format!("{path}/{id}"),
+                        r#"{"schemas":["private"],"Operations":[]}"#,
+                    )
+                    .await,
+                    400,
+                    "request denied",
+                )
+                .await;
+            }
+        }
     }
 }

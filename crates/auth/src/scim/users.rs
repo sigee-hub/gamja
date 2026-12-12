@@ -1,7 +1,7 @@
 use super::{
     SCIM_SCHEMA_LIST, SCIM_SCHEMA_PATCH, SCIM_SCHEMA_USER,
     http::{
-        parse_scim_eq_filter, scim_empty, scim_error, scim_json, validate_scim_id,
+        ScimError, parse_scim_eq_filter, scim_empty, scim_json, validate_scim_id,
         validate_scim_text,
     },
     types::{ScimGroupRecord, ScimPatchRequest, ScimUserInput, ScimUserRecord},
@@ -76,7 +76,7 @@ impl Authority {
         .await
         .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
         else {
-            return scim_error(409, "uniqueness", "userName already provisioned");
+            return Ok(ScimError::DuplicateUser.response());
         };
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
