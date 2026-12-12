@@ -608,14 +608,8 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
     let mut cfg = or_cfg(mock.base_url.clone());
     cfg.tier2_approval_mode = Tier2ApprovalMode::ManualOnly;
     let mut eng = AutopilotEngine::new(cfg, backend.clone()).unwrap();
-    let qa = ev(
-        "e1",
-        "rg-12",
-        "io.gamja.quorum.degraded",
-        1_700_000_010_000,
-        "Bearer topsecret_sum ops2@example.com",
-        json!({"sub_quorum_groups": 1, "group_id": "rg-12"}),
-    );
+    let mut qa = quorum_ev("e1", 1_700_000_010_000);
+    qa.summary = "Bearer topsecret_sum ops2@example.com".into();
     eng.handle_ticket(qa).await.unwrap();
     assert!(mock.captured().is_empty());
 

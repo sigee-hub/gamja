@@ -3,7 +3,7 @@ use crate::{
     audit::AuditLog,
     coalescer::{AlertEvent, MaintenanceConflictGuard},
     decision::{
-        ClusterFeatureVector, RuleActionSpec, RuleSet, VerificationCheck,
+        ClusterFeatureVector, RuleActionSpec, RuleSet, Tier2Template, VerificationCheck,
         pipeline::evaluate_matched_rule,
     },
     playbooks::{BoxFuture, ClusterBackend},
@@ -125,7 +125,7 @@ async fn run_rule(
         cards: &mut Vec::new(),
         next_card_seq: &mut 1,
     };
-    let result = evaluate_matched_rule(ctx).await;
+    let result = evaluate_matched_rule(ctx, Default::default()).await;
     assert_eq!(result.audit_seq, audit.head_seq());
     audit.verify_chain().unwrap();
     (result, audit)
@@ -308,4 +308,224 @@ async fn successful_and_skipped_checks_leave_card_pending() {
         assert_eq!(result.status, PrescriptionStatus::PendingApproval);
         assert_eq!(result.verification, Some(expected));
     }
+}
+
+async fn failover(
+    details: Value,
+    snapshot: Value,
+    rules: RuleSet,
+) -> crate::decision::DecisionEvalResult {
+    use crate::decision::{DecisionEngine, EvaluateAlertContext};
+    DecisionEngine::new(rules)
+        .evaluate_alert(EvaluateAlertContext {
+            alert: &AlertEvent {
+                event_id: "alert".into(),
+                cluster: "prod".into(),
+                zone: "a".into(),
+                subject: "unrelated-node".into(),
+                event_type: "quorum".into(),
+                severity: EventSeverity::Critical,
+                timestamp_ms: 1,
+                summary: String::new(),
+                details,
+            },
+            incident_id: "incident",
+            snapshot: Some(&snapshot),
+            maintenance: &MaintenanceConflictGuard::new(),
+            backend: &Backend {
+                scrub: Check::Pass,
+                rebalance: Check::Pass,
+            },
+            audit: &mut AuditLog::new(),
+            cards: &mut Vec::new(),
+            next_card_seq: &mut 1,
+        })
+        .await
+        .expect("evaluate failover alert")
+}
+
+fn assert_pending(result: crate::decision::DecisionEvalResult) {
+    assert_eq!(
+        result.prescription.status,
+        PrescriptionStatus::PendingApproval
+    );
+    assert_eq!(result.prescription.features.group_id.as_deref(), Some("B"));
+    assert_eq!(
+        result.prescription.features.standby_replica_id.as_deref(),
+        Some("b2")
+    );
+    assert_eq!(result.blocked_cards.len(), 1);
+    assert_eq!(result.blocked_cards[0].status, ApprovalCardStatus::Pending);
+    assert!(matches!(&result.blocked_cards[0].action,
+        Tier2Action::ForceFailover {group_id, target_replica_id, ..}
+        if group_id == "B" && target_replica_id == "b2"));
+}
+
+fn assert_advisory(result: crate::decision::DecisionEvalResult) -> String {
+    assert!(result.blocked_cards.is_empty());
+    assert!(result.executed_tier1.is_empty());
+    let rx = result.prescription;
+    assert_eq!(rx.status, PrescriptionStatus::Advisory);
+    assert_eq!(rx.tier, ActionTier::Tier0ReadOnly);
+    assert!(rx.approval_card_id.is_none());
+    rx.recommended_action
+}
+
+#[tokio::test]
+async fn failover_uses_only_the_affected_groups_standby_in_either_order() {
+    use serde_json::json;
+    let a = json!({"group_id":"A","sub_quorum_fail_closed":false,"standby_replica_id":"a2"});
+    let b = json!({"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2",
+        "leader_replica":"b1","members":["b1","b2"]});
+    for groups in [json!([a, b]), json!([b, a])] {
+        assert_pending(
+            failover(
+                Value::Null,
+                json!({"replica_groups":groups}),
+                RuleSet::default_builtin(),
+            )
+            .await,
+        );
+    }
+    assert_pending(
+        failover(
+            json!({"sub_quorum_groups":1,"group_id":"B","target_replica_id":"b2"}),
+            Value::Null,
+            RuleSet::default_builtin(),
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_failover_lists_sorted_groups_unless_an_explicit_group_matches() {
+    use serde_json::json;
+    let snapshot = json!({"matching_groups":[
+        {"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"},
+        {"group_id":"A","sub_quorum_fail_closed":true,"standby_replica_id":"a2"}
+    ]});
+    let message =
+        assert_advisory(failover(Value::Null, snapshot.clone(), RuleSet::default_builtin()).await);
+    assert!(message.contains("[A, B]"));
+    assert_pending(
+        failover(
+            json!({"group_id":"B"}),
+            snapshot.clone(),
+            RuleSet::default_builtin(),
+        )
+        .await,
+    );
+    for details in [
+        json!({"group_id":"C"}),
+        json!({"group_id":"B","target_replica_id":"a2"}),
+    ] {
+        assert_advisory(failover(details, snapshot.clone(), RuleSet::default_builtin()).await);
+    }
+}
+
+#[tokio::test]
+async fn failover_rejects_missing_unrelated_and_contradictory_placement() {
+    use serde_json::json;
+    let b = json!({"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"});
+    assert_advisory(
+        failover(
+            json!({"group_id":"A","target_replica_id":"a2","sub_quorum_groups":1}),
+            json!({"replica_groups":[b]}),
+            RuleSet::default_builtin(),
+        )
+        .await,
+    );
+    for snapshot in [
+        json!({"sub_quorum_groups":1}),
+        json!({"replica_groups":[{"group_id":"A","sub_quorum_fail_closed":false,"standby_replica_id":"a2"},
+            {"group_id":"B","sub_quorum_fail_closed":true}]}),
+        json!({"replica_groups":[b,{"group_id":"B","sub_quorum_fail_closed":false}]}),
+        json!({"replica_groups":[b,{"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b3"}]}),
+        json!({"replica_groups":[b,{"sub_quorum_fail_closed":true}]}),
+        json!({"replica_groups":[b],"group_id":"B","leader_replica":"b2"}),
+        json!({"replica_groups":[b],"group_id":"B","members":["b1"]}),
+        json!({"replica_groups":[b],"group_id":"A"}),
+        json!({"replica_groups":[b],"target_replica_id":"a2"}),
+        json!({"replica_groups":[b],"group_id":"A","target_replica_id":"a2","sub_quorum_groups":1}),
+        json!({"replica_groups":[b],"sub_quorum_groups":2}),
+        json!({"replica_groups":[b],"sub_quorum_groups":0}),
+        json!({"replica_groups":[b],"group_id":"B","members":["b2","b2"]}),
+        json!({"replica_groups":[b],"group_id":"B","members":["b2"],"leader_replica":"b1"}),
+    ] {
+        assert_advisory(failover(Value::Null, snapshot, RuleSet::default_builtin()).await);
+    }
+}
+
+#[tokio::test]
+async fn flat_failover_requires_consistent_counts() {
+    use serde_json::json;
+    for (groups, degraded, closed) in [(1, 1, 0), (0, 1, 1), (1, 2, 1), (1, 1, 1)] {
+        let details = json!({
+            "sub_quorum_groups": groups, "degraded_groups": degraded,
+            "sub_quorum_fail_closed_count": closed, "group_id":"B","target_replica_id":"b2"
+        });
+        let result = failover(details, Value::Null, RuleSet::default_builtin()).await;
+        if groups == degraded && groups == closed {
+            assert_pending(result);
+        } else {
+            assert_advisory(result);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unscoped_replica_hints_only_constrain_group_evidence() {
+    use serde_json::json;
+    let snapshot = json!({"replica_groups":[
+        {"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"}
+    ]});
+    let hints = json!({"target_replica_id":"b2","standby_replica_id":"a2"});
+    assert_advisory(failover(hints.clone(), snapshot.clone(), RuleSet::default_builtin()).await);
+    assert_advisory(failover(hints, snapshot.clone(), combined_failover("b2")).await);
+    let matching = json!({"target_replica_id":"b2","standby_replica_id":"b2"});
+    assert_pending(failover(matching.clone(), snapshot, RuleSet::default_builtin()).await);
+    assert_advisory(
+        failover(
+            matching,
+            json!({"replica_groups":[
+                {"group_id":"B","sub_quorum_fail_closed":true}
+            ]}),
+            RuleSet::default_builtin(),
+        )
+        .await,
+    );
+}
+
+fn combined_failover(target: &str) -> RuleSet {
+    let mut rules = RuleSet::default_builtin();
+    let rule = rules
+        .rules
+        .iter_mut()
+        .find(|r| r.rule_id == "builtin-sub-quorum-failover")
+        .unwrap();
+    rule.action = RuleActionSpec::Tier1AndTier2 {
+        tier1_actions: vec![scrub_action()],
+        tier2_action: Tier2Template::ForceFailover {
+            group_id: Some("B".into()),
+            target_replica_id: Some(target.into()),
+            reason: "quorum".into(),
+        },
+        verify_after_exec: false,
+    };
+    rules
+}
+
+#[tokio::test]
+async fn combined_rule_rejects_a_mismatched_template_before_tier_one() {
+    use serde_json::json;
+    assert_advisory(
+        failover(
+            Value::Null,
+            json!({"replica_groups":[
+                {"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"}
+            ]}),
+            combined_failover("a2"),
+        )
+        .await,
+    );
 }

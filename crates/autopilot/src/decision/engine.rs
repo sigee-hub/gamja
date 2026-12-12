@@ -198,7 +198,8 @@ impl DecisionEngine {
             Some(pb) => Some(collect_preflight_evidence(pb, &alert.subject, backend).await),
             None => None,
         };
-        let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);
+        let (features, placement) =
+            ClusterFeatureVector::extract_with_placement(alert, evidence.as_ref(), snapshot);
 
         let Some(rule) = self.rules.match_rule(&features) else {
             return Ok(self.history.record_default_advisory(DefaultAdvisoryArgs {
@@ -224,21 +225,24 @@ impl DecisionEngine {
             )
             .seq;
 
-        let outcome = evaluate_matched_rule(RuleEvalContext {
-            rule,
-            alert,
-            incident_id,
-            features: &features,
-            evidence: evidence.as_ref(),
-            maintenance,
-            maintenance_marker: marker,
-            backend,
-            audit,
-            actor: &actor,
-            now_ms,
-            cards,
-            next_card_seq,
-        })
+        let outcome = evaluate_matched_rule(
+            RuleEvalContext {
+                rule,
+                alert,
+                incident_id,
+                features: &features,
+                evidence: evidence.as_ref(),
+                maintenance,
+                maintenance_marker: marker,
+                backend,
+                audit,
+                actor: &actor,
+                now_ms,
+                cards,
+                next_card_seq,
+            },
+            placement,
+        )
         .await;
 
         let prescription = DecisionPrescription {
@@ -248,7 +252,11 @@ impl DecisionEngine {
             title: rule.title.clone(),
             root_cause: rule.root_cause.clone(),
             confidence_pct: rule.confidence_pct,
-            tier: rule.action.action_tier(),
+            tier: if outcome.status == PrescriptionStatus::Advisory {
+                ActionTier::Tier0ReadOnly
+            } else {
+                rule.action.action_tier()
+            },
             recommended_action: outcome.recommended_action,
             rollback_hint: outcome.rollback_hint,
             status: outcome.status,

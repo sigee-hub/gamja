@@ -7,7 +7,6 @@ use super::{
 use crate::{
     decision::{
         dossier::{AssembleInput, Tier2EvidenceDossier},
-        rules::Tier2Template,
         types::{PrescriptionStatus, RuleEvalContext, RuleExecOutcome, VerificationOutcome},
     },
     playbooks::ExecutionContext,
@@ -183,7 +182,7 @@ fn severity(outcome: &VerificationOutcome) -> u8 {
 pub(in crate::decision) async fn execute_tier1_and_tier2(
     ctx: &mut RuleEvalContext<'_>,
     tier1_templates: &[Tier1Action<Option<String>>],
-    tier2_template: &Tier2Template,
+    mut t2: Tier2Action,
     verify_after_exec: bool,
 ) -> RuleExecOutcome {
     let mut run = Tier1Run::new(ctx.actor, verify_after_exec);
@@ -227,7 +226,6 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         }
     }
 
-    let mut t2 = tier2_template.materialize(ctx.features);
     if let Tier2Action::RestoreWormSnapshot { lock_id, .. } = &mut t2 {
         *lock_id = run
             .sealed_lock_id

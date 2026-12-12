@@ -1,7 +1,9 @@
 //! Deterministic cluster feature extraction for Plane 1 Decision AI.
 
+mod placement;
 use crate::{coalescer::AlertEvent, playbooks::EvidenceBundle};
 use contracts::{events::EventSeverity, security_shield::RansomwareAlertPayload};
+pub(super) use placement::Placement;
 use serde::{Deserialize, Serialize};
 
 /// Deterministic feature vector extracted from alerts, Tier-0 evidence, and optional snapshots.
@@ -54,6 +56,15 @@ impl ClusterFeatureVector {
         evidence: Option<&EvidenceBundle>,
         snapshot: Option<&serde_json::Value>,
     ) -> Self {
+        Self::extract_with_placement(alert, evidence, snapshot).0
+    }
+
+    pub(super) fn extract_with_placement(
+        alert: &AlertEvent,
+        evidence: Option<&EvidenceBundle>,
+        snapshot: Option<&serde_json::Value>,
+    ) -> (Self, Placement) {
+        let mut placement = Placement::default();
         let mut features = Self {
             subject: alert.subject.clone(),
             severity: alert.severity,
@@ -61,18 +72,18 @@ impl ClusterFeatureVector {
             ..Self::default()
         };
 
-        let mut has_latency = features.merge_json(&alert.details);
+        let mut has_latency = features.merge_input(&alert.details, &mut placement);
 
         if let Some(bundle) = evidence {
             for item in &bundle.items {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.summary) {
-                    has_latency |= features.merge_json(&parsed);
+                    has_latency |= features.merge_input(&parsed, &mut placement);
                 }
             }
         }
 
         if let Some(snap) = snapshot {
-            has_latency |= features.merge_json(snap);
+            has_latency |= features.merge_input(snap, &mut placement);
         }
 
         if !has_latency {
@@ -81,12 +92,16 @@ impl ClusterFeatureVector {
         features.max_disk_pressure_pct = features.max_disk_pressure_pct.min(100);
         features.max_mem_pressure_pct = features.max_mem_pressure_pct.min(100);
         features.scrub_lag_pct = features.scrub_lag_pct.min(100);
-        features
+        (features, placement)
     }
 
     /// Merge numeric telemetry and placement identifiers from an arbitrary JSON object.
     /// Returns whether this input supplied a numeric latency, including zero.
     pub fn merge_json(&mut self, value: &serde_json::Value) -> bool {
+        self.merge_input(value, &mut Placement::default())
+    }
+
+    fn merge_input(&mut self, value: &serde_json::Value, placement: &mut Placement) -> bool {
         let Some(obj) = value.as_object() else {
             return false;
         };
@@ -123,25 +138,24 @@ impl ClusterFeatureVector {
         if let Some(v) = read_u64(obj, &["credit_stalls", "io_credit_stalls", "stalls"]) {
             self.credit_stalls = self.credit_stalls.max(v);
         }
-        if let Some(v) = read_u32(
-            obj,
-            &[
-                "sub_quorum_groups",
-                "degraded_groups",
-                "sub_quorum_fail_closed_count",
-            ],
-        ) {
-            self.sub_quorum_groups = self.sub_quorum_groups.max(v);
-        }
         if let Some(v) = read_u32(obj, &["scrub_lag_pct", "scrub_behind_pct"]) {
             self.scrub_lag_pct = self.scrub_lag_pct.max(v.min(100));
         }
 
-        if self.group_id.is_none() {
-            self.group_id = read_str(obj, &["group_id", "replica_group_id"]);
-        }
-        if self.standby_replica_id.is_none() {
-            self.standby_replica_id = read_str(obj, &["standby_replica_id", "target_replica_id"]);
+        placement.observe(obj, self);
+        if self.sub_quorum_groups > 0 {
+            (self.group_id, self.standby_replica_id) = placement
+                .selected(self.sub_quorum_groups, None, None)
+                .map(|(id, standby)| (id.to_owned(), standby.to_owned()))
+                .unzip();
+        } else {
+            if self.group_id.is_none() {
+                self.group_id = read_str(obj, &["group_id", "replica_group_id"]);
+            }
+            if self.standby_replica_id.is_none() {
+                self.standby_replica_id =
+                    read_str(obj, &["standby_replica_id", "target_replica_id"]);
+            }
         }
         if self.principal_id.is_none() {
             self.principal_id = read_str(obj, &["principal_id", "principal"]);
@@ -183,10 +197,6 @@ impl ClusterFeatureVector {
 
         self.merge_disk_and_mem_ratios(obj);
         let node_latency = self.merge_nodes_array(obj.get("nodes").or_else(|| obj.get("agents")));
-        self.merge_groups_array(
-            obj.get("replica_groups")
-                .or_else(|| obj.get("matching_groups")),
-        );
         self.merge_scrub_array(obj.get("scrub"));
         latency.is_some() || node_latency
     }
@@ -243,29 +253,6 @@ impl ClusterFeatureVector {
         self.degraded_nodes = self.degraded_nodes.max(degraded);
         self.offline_nodes = self.offline_nodes.max(offline);
         has_latency
-    }
-
-    fn merge_groups_array(&mut self, maybe_arr: Option<&serde_json::Value>) {
-        let Some(arr) = maybe_arr.and_then(|v| v.as_array()) else {
-            return;
-        };
-        let mut sub_quorum = 0u32;
-        for entry in arr {
-            let Some(group) = entry.as_object() else {
-                continue;
-            };
-            if group
-                .get("sub_quorum_fail_closed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                sub_quorum = sub_quorum.saturating_add(1);
-            }
-            if self.group_id.is_none() {
-                self.group_id = read_str(group, &["group_id"]);
-            }
-        }
-        self.sub_quorum_groups = self.sub_quorum_groups.max(sub_quorum);
     }
 
     fn merge_scrub_array(&mut self, maybe_arr: Option<&serde_json::Value>) {

@@ -1108,11 +1108,13 @@ async fn decision_ai_auto_approve_fallbacks_circuit_breaker_and_rpcs() -> Result
         ..Default::default()
     };
 
+    st.s.lock().unwrap().groups[0].sub_quorum_fail_closed = true;
+    let standby = rep(3).to_hex();
     let node = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-1", 12)).await?;
     let (api, gid) = (node.http_addr(), grp(9).to_hex());
     run_cases(&st.console_http, api, &format!(r#"
 GET /v1/autopilot/status | 200 | - | {{"tier2_approval_mode":"auto_approve"}}
-POST /v1/autopilot/decide | 200 | {{"subject":"{gid}","kind":"io.gamja.quorum.degraded","severity":"critical","summary":"Authorization: Bearer super-secret-wire","details":{{"sub_quorum_groups":1,"group_id":"{gid}","target_replica_id":"node-02","api_key":"sk-or-v1-leaked"}}}} | {{"prescription":{{"status":"approved"}},"blocked_cards":[{{"decided_by":"decision-ai:openrouter:anthropic/claude-sonnet-4"}}]}}
+POST /v1/autopilot/decide | 200 | {{"subject":"{gid}","kind":"io.gamja.quorum.degraded","severity":"critical","summary":"Authorization: Bearer super-secret-wire","details":{{"sub_quorum_groups":1,"group_id":"{gid}","target_replica_id":"{standby}","api_key":"sk-or-v1-leaked"}}}} | {{"prescription":{{"status":"approved"}},"blocked_cards":[{{"decided_by":"decision-ai:openrouter:anthropic/claude-sonnet-4"}}]}}
 POST /v1/autopilot/decide | 200 | {{"cluster":"prod-kr","zone":"az-a","subject":"rack-a","kind":"io.gamja.rack.power_fault","severity":"critical","summary":"pdu"}} | {{"circuit_breaker":{{"count":2}}}}
 POST /v1/autopilot/tickets | 200 | {{"subject":"node-03","event_type":"io.gamja.node_degraded","severity":"critical","summary":"deg"}} | {{"circuit_breaker":{{"count":3}}}}
 GET /v1/autopilot/status | 200 | - | {{"chain_valid":true}}
@@ -1133,7 +1135,7 @@ GET /v1/autopilot/status | 200 | - | {{"chain_valid":true}}
             && !wire[0].contains("sk-or-v1-leaked")
             && ops.len() == 3
             && audit.entries.len() == 3
-            && matches!(&ops[0].op, AdminOpKind::PromoteTerm { target_node_id, request } if target_node_id == "node-02" && request.force_subquorum)
+            && matches!(&ops[0].op, AdminOpKind::PromoteTerm { target_node_id, request } if target_node_id == "node-02" && request.group == grp(9) && request.force_subquorum)
             && matches!(&ops[1].op, AdminOpKind::DrainRack { rack_id, .. } if rack_id == "rack-a")
             && matches!(&ops[2].op, AdminOpKind::SetNodeState { target_node_id, request } if target_node_id == "node-03" && request.state == NodeState::Draining)
     );
@@ -1330,17 +1332,7 @@ POST /v1/autopilot/tickets | 200 | {{"event_id":"em","cluster":"prod-kr","zone":
             .unwrap()
             .to_owned()
     };
-    let c2 = card(
-        decide(
-            &st.console_http,
-            api,
-            "rg-09",
-            "io.gamja.quorum.degraded",
-            "q",
-        )
-        .await,
-    );
-    let c3 = card(
+    let rack_card = card(
         decide(
             &st.console_http,
             api,
@@ -1350,20 +1342,37 @@ POST /v1/autopilot/tickets | 200 | {{"event_id":"em","cluster":"prod-kr","zone":
         )
         .await,
     );
-    let c4 = card(
-        decide(
+    let quorum_request = |summary: &str, standby| {
+        json!({
+            "cluster": "prod-kr", "zone": "az-a", "subject": grp(9).to_hex(),
+            "kind": "io.gamja.quorum.degraded", "severity": "critical", "summary": summary,
+            "details": {"group_id": grp(9).to_hex(), "target_replica_id": rep(standby).to_hex()}
+        })
+        .to_string()
+    };
+    st.s.lock().unwrap().groups[0].sub_quorum_fail_closed = true;
+    let first_quorum_card = card(
+        api_post(
             &st.console_http,
             api,
-            "rg-02",
-            "io.gamja.quorum.degraded",
-            "q2",
+            "/v1/autopilot/decide",
+            &quorum_request("q", 3),
+        )
+        .await,
+    );
+    let second_quorum_card = card(
+        api_post(
+            &st.console_http,
+            api,
+            "/v1/autopilot/decide",
+            &quorum_request("q2", 4),
         )
         .await,
     );
     run_cases(&st.console_http, api, &format!(r#"
-POST /v1/autopilot/ask | 200 | {{"question":"거절 {c2} policy hold"}} | {{"decision_status":"rejected"}}
-POST /v1/autopilot/approvals/{c3}/reject | 200 | {{"reason":"expired"}} | {{"card":{{"status":"rejected"}}}}
-POST /v1/autopilot/approvals/{c4}/reject | 200 | {{"reason":"no"}} | {{"card":{{"status":"rejected"}}}}
+POST /v1/autopilot/ask | 200 | {{"question":"거절 {first_quorum_card} policy hold"}} | {{"decision_status":"rejected"}}
+POST /v1/autopilot/approvals/{rack_card}/reject | 200 | {{"reason":"expired"}} | {{"card":{{"status":"rejected"}}}}
+POST /v1/autopilot/approvals/{second_quorum_card}/reject | 200 | {{"reason":"no"}} | {{"card":{{"status":"rejected"}}}}
 "#)).await;
 
     let a = ask(

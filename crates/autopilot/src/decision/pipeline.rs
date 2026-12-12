@@ -1,15 +1,19 @@
 //! Tier-1, Tier-2, combined, and advisory rule evaluation pipeline.
 
 use super::{
-    rules::{RuleActionSpec, Tier2Template},
+    features::Placement,
+    rules::RuleActionSpec,
     types::{PrescriptionStatus, RuleEvalContext, RuleExecOutcome, VerificationOutcome},
     verify::{Tier1Run, default_compensatory_rollback, execute_tier1_and_tier2, issue_tier2_card},
 };
-use crate::policy::{ActionTier, PolicyDecision, PolicyGate, Tier1Action};
+use crate::policy::{ActionTier, PolicyDecision, PolicyGate, Tier1Action, Tier2Action};
 
 pub(super) const NATIVE_DECISION_ACTOR: &str = "native-decision-engine";
 
-pub(super) async fn evaluate_matched_rule(mut ctx: RuleEvalContext<'_>) -> RuleExecOutcome {
+pub(super) async fn evaluate_matched_rule(
+    mut ctx: RuleEvalContext<'_>,
+    placement: Placement,
+) -> RuleExecOutcome {
     let rule_action = &ctx.rule.action;
     match rule_action {
         RuleActionSpec::Tier1 {
@@ -25,12 +29,19 @@ pub(super) async fn evaluate_matched_rule(mut ctx: RuleEvalContext<'_>) -> RuleE
             )
             .await
         }
-        RuleActionSpec::Tier2 { action } => evaluate_tier2_rule(&mut ctx, action).await,
+        RuleActionSpec::Tier2 { action } => match action.materialize(ctx.features, &placement) {
+            Ok(action) => evaluate_tier2_rule(&mut ctx, action).await,
+            Err(reason) => evaluate_advisory_rule(&mut ctx, &reason),
+        },
         RuleActionSpec::Tier1AndTier2 {
             tier1_actions,
             tier2_action,
             verify_after_exec,
         } => {
+            let tier2_action = match tier2_action.materialize(ctx.features, &placement) {
+                Ok(action) => action,
+                Err(reason) => return evaluate_advisory_rule(&mut ctx, &reason),
+            };
             execute_tier1_and_tier2(&mut ctx, tier1_actions, tier2_action, *verify_after_exec).await
         }
         RuleActionSpec::Advisory { recommendation } => {
@@ -135,11 +146,7 @@ async fn evaluate_tier1_rule(
     }
 }
 
-async fn evaluate_tier2_rule(
-    ctx: &mut RuleEvalContext<'_>,
-    action: &Tier2Template,
-) -> RuleExecOutcome {
-    let t2 = action.materialize(ctx.features);
+async fn evaluate_tier2_rule(ctx: &mut RuleEvalContext<'_>, t2: Tier2Action) -> RuleExecOutcome {
     let recommended_action = t2.format_summary();
     let rollback_hint = ctx.rollback_hint_or(|| t2.rollback_hint());
     let card_outcome = issue_tier2_card(ctx, &t2).await;

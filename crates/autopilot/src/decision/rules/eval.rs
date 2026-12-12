@@ -2,7 +2,7 @@
 
 use super::catalog::{DecisionRule, RuleSet, Tier2Template};
 use crate::{
-    decision::features::ClusterFeatureVector,
+    decision::features::{ClusterFeatureVector, Placement},
     policy::{
         MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, Tier1Action,
         Tier2Action,
@@ -230,9 +230,13 @@ impl Tier1Action<Option<String>> {
 }
 
 impl Tier2Template {
-    pub fn materialize(&self, features: &ClusterFeatureVector) -> Tier2Action {
+    pub(in crate::decision) fn materialize(
+        &self,
+        features: &ClusterFeatureVector,
+        placement: &Placement,
+    ) -> Result<Tier2Action, String> {
         let subject = fallback_non_empty(&features.subject, "unspecified");
-        match self {
+        Ok(match self {
             Self::DecommissionNode { node_id, reason } => Tier2Action::DecommissionNode {
                 node_id: pick_non_empty(node_id.as_deref(), subject),
                 reason: reason.clone(),
@@ -241,19 +245,18 @@ impl Tier2Template {
                 group_id,
                 target_replica_id,
                 reason,
-            } => Tier2Action::ForceFailover {
-                group_id: group_id
-                    .as_deref()
-                    .or(features.group_id.as_deref())
-                    .unwrap_or(subject)
-                    .to_owned(),
-                target_replica_id: target_replica_id
-                    .as_deref()
-                    .or(features.standby_replica_id.as_deref())
-                    .unwrap_or("healthy-replica")
-                    .to_owned(),
-                reason: reason.clone(),
-            },
+            } => {
+                let (group_id, target_replica_id) = placement.resolve(
+                    features.sub_quorum_groups,
+                    group_id.as_deref(),
+                    target_replica_id.as_deref(),
+                )?;
+                Tier2Action::ForceFailover {
+                    group_id,
+                    target_replica_id,
+                    reason: reason.clone(),
+                }
+            }
             Self::DrainRack { rack_id, reason } => Tier2Action::DrainRack {
                 rack_id: pick_non_empty(rack_id.as_deref(), subject),
                 reason: reason.clone(),
@@ -292,7 +295,7 @@ impl Tier2Template {
                 target_generation: features.pre_infection_generation,
                 reason: reason.clone(),
             },
-        }
+        })
     }
 }
 
