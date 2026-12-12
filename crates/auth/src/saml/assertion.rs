@@ -16,22 +16,38 @@ impl Authority {
         in_response_to: &str,
     ) -> Result<String> {
         let now = crate::now()?;
-        let skew = config.clock_skew_secs;
+        Self::validate_saml_at(
+            assertion,
+            in_response_to,
+            &config.resolved_sp_entity_id(&self.config.network.public_origin),
+            self.saml_acs_url()?.as_str(),
+            now,
+            config.clock_skew_secs,
+        )
+    }
+
+    fn validate_saml_at(
+        assertion: &xml::Element,
+        in_response_to: &str,
+        sp_id: &str,
+        acs_url: &str,
+        now: u64,
+        skew: u64,
+    ) -> Result<String> {
         let conditions = assertion
             .find_local("Conditions")
             .ok_or(Error::Unauthorized)?;
         if let Some(not_before) = conditions.attr("NotBefore") {
-            let nb = parse_saml_iso8601(not_before)?;
+            let nb = saml_utc_seconds(not_before)?;
             if now.saturating_add(skew) < nb {
                 return Err(Error::Unauthorized);
             }
         }
         let not_on_or_after = conditions.attr("NotOnOrAfter").ok_or(Error::Unauthorized)?;
-        let noa = parse_saml_iso8601(not_on_or_after)?;
+        let noa = saml_utc_seconds(not_on_or_after)?;
         if now >= noa.saturating_add(skew) {
             return Err(Error::Unauthorized);
         }
-        let sp_id = config.resolved_sp_entity_id(&self.config.network.public_origin);
         let audience_ok = conditions
             .children_elements()
             .filter(|el| el.local == "AudienceRestriction")
@@ -50,7 +66,6 @@ impl Authority {
             .map(|el| el.text().trim().to_owned())
             .filter(|s| !s.is_empty())
             .ok_or(Error::Unauthorized)?;
-        let acs_url = self.saml_acs_url()?;
         if subject_el.count_children_local("SubjectConfirmation") != 1 {
             return Err(Error::Unauthorized);
         }
@@ -68,11 +83,11 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let recipient = scd.attr("Recipient").ok_or(Error::Unauthorized)?;
-        if recipient != acs_url.as_str() {
+        if recipient != acs_url {
             return Err(Error::Unauthorized);
         }
         let noa_s = scd.attr("NotOnOrAfter").ok_or(Error::Unauthorized)?;
-        if now >= parse_saml_iso8601(noa_s)?.saturating_add(skew) {
+        if now >= saml_utc_seconds(noa_s)?.saturating_add(skew) {
             return Err(Error::Unauthorized);
         }
         Ok(subject)
@@ -160,57 +175,100 @@ fn extract_saml_attributes(assertion: &xml::Element) -> BTreeMap<String, Vec<Str
     attrs
 }
 
-/// Parse UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional seconds / `+00:00`) into unix seconds.
-pub(crate) fn parse_saml_iso8601(raw: &str) -> Result<u64> {
-    let s = raw.trim();
-    let s = s
-        .strip_suffix('Z')
-        .or_else(|| s.strip_suffix("+00:00"))
-        .ok_or(Error::Unauthorized)?;
-    let (date_part, time_part) = s.split_once('T').ok_or(Error::Unauthorized)?;
-    let time_main = time_part.split('.').next().unwrap_or(time_part);
-    let mut d = date_part.split('-');
-    let year: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let month: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let day: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(Error::Unauthorized);
+/// SAML accepts surrounding whitespace and either Z or +00:00 for UTC.
+/// The shared parser validates the entire timestamp and returns whole seconds.
+fn saml_utc_seconds(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let normalized;
+    let utc = if let Some(stem) = trimmed.strip_suffix("+00:00") {
+        normalized = format!("{stem}Z");
+        &normalized
+    } else {
+        trimmed
+    };
+    model::time::parse_rfc3339_utc(utc).map_err(|_| Error::Unauthorized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_suffixes_and_fractions_preserve_whole_seconds() {
+        for suffix in ["Z", "+00:00"] {
+            for (stamp, seconds) in [
+                ("1970-01-01T00:00:00", 0),
+                ("2000-02-29T00:00:00", 951_782_400),
+                ("9999-12-31T23:59:59", 253_402_300_799),
+            ] {
+                for len in 0..=9 {
+                    let fraction = if len == 0 { "" } else { &".987654321"[..=len] };
+                    let raw = format!("  {stamp}{fraction}{suffix}\n");
+                    assert_eq!(saml_utc_seconds(&raw).unwrap(), seconds, "{raw}");
+                }
+            }
+        }
     }
-    let mut t = time_main.split(':');
-    let hour: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let min: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let sec: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    if t.next().is_some()
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return Err(Error::Unauthorized);
+
+    #[test]
+    fn malformed_timestamps_are_unauthorized() {
+        for raw in [
+            "",
+            "1969-12-31T23:59:59.999999999Z",
+            "2100-02-29T00:00:00Z",
+            "2024-04-31T00:00:00+00:00",
+            "2024-2-29T00:00:00Z",
+            "2024-02-29T1:00:00Z",
+            "2024-02-29T24:00:00Z",
+            "2024-02-29T00:00:60Z",
+            "2024-02-29T00:00:00",
+            "2024-02-29T00:00:00z",
+            "2024-02-29T00:00:00-00:00",
+            "2024-02-29T00:00:00+01:00",
+            "2024-02-29T00:00:00Z+00:00",
+            "2024-02-29T00:00:00.Z",
+            "2024-02-29T00:00:00.1a+00:00",
+            "2024-02-29T00:00:00.1234567890Z",
+        ] {
+            assert!(
+                matches!(saml_utc_seconds(raw), Err(Error::Unauthorized)),
+                "{raw}"
+            );
+        }
     }
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let total = days * 86400 + hour * 3600 + min * 60 + sec;
-    u64::try_from(total).map_err(|_| Error::Unauthorized)
+
+    #[test]
+    fn skew_includes_not_before_and_excludes_both_expiries() {
+        let validate = |now, assertion_end, subject_end| {
+            let assertion = xml::parse_xml(&format!(r#"<Assertion>
+                <Conditions NotBefore="1970-01-01T00:00:10Z" NotOnOrAfter="1970-01-01T00:00:{assertion_end}.99+00:00">
+                    <AudienceRestriction><Audience>urn:orchard:sp</Audience></AudienceRestriction>
+                </Conditions>
+                <Subject><NameID>hazel-47</NameID><SubjectConfirmation>
+                    <SubjectConfirmationData InResponseTo="req-37" Recipient="https://orchard.test/acs"
+                        NotOnOrAfter="1970-01-01T00:00:{subject_end}.1Z"/>
+                </SubjectConfirmation></Subject>
+            </Assertion>"#)).unwrap();
+            Authority::validate_saml_at(
+                &assertion,
+                "req-37",
+                "urn:orchard:sp",
+                "https://orchard.test/acs",
+                now,
+                3,
+            )
+        };
+        assert!(matches!(validate(6, 20, 30), Err(Error::Unauthorized)));
+        assert_eq!(validate(7, 20, 30).unwrap(), "hazel-47");
+        for (assertion_end, subject_end) in [(20, 30), (30, 20)] {
+            assert_eq!(
+                validate(22, assertion_end, subject_end).unwrap(),
+                "hazel-47"
+            );
+            assert!(matches!(
+                validate(23, assertion_end, subject_end),
+                Err(Error::Unauthorized)
+            ));
+        }
+    }
 }
