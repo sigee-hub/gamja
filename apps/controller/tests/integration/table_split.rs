@@ -234,7 +234,8 @@ impl TableSplitPort for MockTableAgent {
                 ));
             }
             let expected = req.expected_owner_token.unwrap_or(0);
-            let unsealed_same_range = owner_token == 0
+            let unsealed_same_range = req.role == contracts::table::SplitSealRole::SourceAbort
+                && owner_token == 0
                 && current_range
                     .as_ref()
                     .map_or(req.start_pk.is_empty() && req.end_pk.is_none(), |(s, e)| {

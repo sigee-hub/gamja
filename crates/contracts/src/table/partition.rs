@@ -213,10 +213,37 @@ fn jump_consistent_hash(mut key: u64, num_buckets: usize) -> usize {
     b as usize
 }
 
+/// Stable wire and durable fence tags. Target ownership starts with import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SplitSealRole {
+    Local = 0,
+    SourceAcquire = 1,
+    SourceAbort = 2,
+    SourceRelease = 3,
+    TargetComplete = 4,
+}
+
+impl TryFrom<u8> for SplitSealRole {
+    type Error = Error;
+
+    fn try_from(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Local),
+            1 => Ok(Self::SourceAcquire),
+            2 => Ok(Self::SourceAbort),
+            3 => Ok(Self::SourceRelease),
+            4 => Ok(Self::TargetComplete),
+            _ => Err(Error::corruption("invalid split seal role")),
+        }
+    }
+}
+
 /// Request to seal/fence a table partition range with optional conditional owner-token CAS
 /// and monotonic split operation identity guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitSealReq {
+    pub role: SplitSealRole,
     pub table_id: TableId,
     pub start_pk: Vec<u8>,
     pub end_pk: Option<Vec<u8>>,
@@ -233,12 +260,32 @@ impl SplitSealReq {
     /// Unconditional seal into steady-state (`owner_token = 0`, `op_id = 0`) for direct unit tests.
     pub fn unconditional(table_id: TableId, start_pk: Vec<u8>, end_pk: Option<Vec<u8>>) -> Self {
         Self {
+            role: SplitSealRole::Local,
             table_id,
             start_pk,
             end_pk,
             expected_owner_token: None,
             owner_token: 0,
             op_id: 0,
+        }
+    }
+
+    fn retire(
+        role: SplitSealRole,
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        expected: u64,
+        op_id: u64,
+    ) -> Self {
+        Self {
+            role,
+            table_id,
+            start_pk,
+            end_pk,
+            expected_owner_token: Some(expected),
+            owner_token: 0,
+            op_id,
         }
     }
 
@@ -250,14 +297,50 @@ impl SplitSealReq {
         end_pk: Option<Vec<u8>>,
         op_id: u64,
     ) -> Self {
-        Self {
+        Self::retire(
+            SplitSealRole::TargetComplete,
             table_id,
             start_pk,
             end_pk,
-            expected_owner_token: Some(op_id),
-            owner_token: 0,
             op_id,
-        }
+            op_id,
+        )
+    }
+
+    /// Restore the original source range after the controller commits abort.
+    pub fn source_abort(
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        owner_token: u64,
+        op_id: u64,
+    ) -> Self {
+        Self::retire(
+            SplitSealRole::SourceAbort,
+            table_id,
+            start_pk,
+            end_pk,
+            owner_token,
+            op_id,
+        )
+    }
+
+    /// Retire the source without changing the retained range after purge.
+    pub fn source_release(
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        owner_token: u64,
+        op_id: u64,
+    ) -> Self {
+        Self::retire(
+            SplitSealRole::SourceRelease,
+            table_id,
+            start_pk,
+            end_pk,
+            owner_token,
+            op_id,
+        )
     }
 
     /// Conditional fence/transition requiring `expected_owner_token` to match the current owner.
@@ -269,6 +352,7 @@ impl SplitSealReq {
         owner_token: u64,
     ) -> Self {
         Self {
+            role: SplitSealRole::Local,
             table_id,
             start_pk,
             end_pk,
@@ -278,9 +362,10 @@ impl SplitSealReq {
         }
     }
 
-    /// Attaches a monotonic controller split operation ID to guard against stale/superseded RPCs.
+    /// Bind a conditional source acquisition to its controller operation.
     #[must_use]
     pub fn with_op_id(mut self, op_id: u64) -> Self {
+        self.role = SplitSealRole::SourceAcquire;
         self.op_id = op_id;
         self
     }

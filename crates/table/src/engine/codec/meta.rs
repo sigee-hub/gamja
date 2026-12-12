@@ -1,7 +1,7 @@
 //! Binary codecs for vector deltas, SPFresh manifests/maps, split fences, and table counters.
 
 use crate::keys;
-use contracts::table::{KeyScalar, TableId, TableKey};
+use contracts::table::{KeyScalar, SplitSealRole, TableId, TableKey};
 use model::{
     Error, Result,
     binary::{ByteCursor, Magic},
@@ -192,6 +192,8 @@ pub fn decode_spfresh_table_key(bytes: &[u8]) -> Result<TableKey> {
 /// key-range fence persisted per table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitFenceState {
+    /// Active ownership or last retirement, for exact retries after takeover.
+    pub role: SplitSealRole,
     pub epoch: u64,
     /// Active split operation owner token (`0` = steady-state unowned, `> 0` = active split op).
     pub owner_token: u64,
@@ -199,11 +201,15 @@ pub struct SplitFenceState {
     pub retired_op_watermark: u64,
     pub start_pk: Vec<u8>,
     pub end_pk: Option<Vec<u8>>,
+    /// Original upper bound while acquired (None for infinity). Cleared on exit.
+    pub source_end_pk: Option<Vec<u8>>,
 }
 
 impl Default for SplitFenceState {
     fn default() -> Self {
         Self {
+            role: SplitSealRole::Local,
+            source_end_pk: None,
             epoch: 1,
             owner_token: 0,
             retired_op_watermark: 0,
@@ -232,14 +238,23 @@ impl SplitFenceState {
         out.extend_from_slice(&self.retired_op_watermark.to_be_bytes());
         out.extend_from_slice(&start_len.to_be_bytes());
         out.extend_from_slice(&self.start_pk);
-        match &self.end_pk {
-            None => out.push(0),
-            Some(end) => {
-                out.push(1);
-                let end_len = u16::try_from(end.len())
-                    .map_err(|_| Error::InvalidArgument("split end_pk exceeds u16".into()))?;
-                out.extend_from_slice(&end_len.to_be_bytes());
-                out.extend_from_slice(end);
+        // Bit zero indicates an end bound. The upper bits identify the seal role.
+        out.push((self.role as u8) << 1 | u8::from(self.end_pk.is_some()));
+        let write_end = |out: &mut Vec<u8>, end: &[u8]| -> Result<()> {
+            let len = u16::try_from(end.len())
+                .map_err(|_| Error::InvalidArgument("split end_pk exceeds u16".into()))?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(end);
+            Ok(())
+        };
+        if let Some(end) = &self.end_pk {
+            write_end(&mut out, end)?;
+        }
+        // A mandatory tag distinguishes an unbounded source from a truncated fence.
+        if self.role == SplitSealRole::SourceAcquire {
+            out.push(u8::from(self.source_end_pk.is_some()));
+            if let Some(end) = &self.source_end_pk {
+                write_end(&mut out, end)?;
             }
         }
         Ok(out)
@@ -255,16 +270,26 @@ impl SplitFenceState {
         let retired_op_watermark = cur.read_u64_be()?;
         let start_len = cur.read_u16_be()? as usize;
         let start_pk = cur.read_slice(start_len)?.to_vec();
-        let end_pk = match cur.read_u8()? {
-            0 => None,
-            1 => {
-                let end_len = cur.read_u16_be()? as usize;
-                Some(cur.read_slice(end_len)?.to_vec())
+        let flags = cur.read_u8()?;
+        let role = SplitSealRole::try_from(flags >> 1)?;
+        let read_end = |cur: &mut ByteCursor<'_>| -> Result<Vec<u8>> {
+            let len = cur.read_u16_be()? as usize;
+            Ok(cur.read_slice(len)?.to_vec())
+        };
+        let end_pk = (flags & 1 != 0).then(|| read_end(&mut cur)).transpose()?;
+        let source_end_pk = if role == SplitSealRole::SourceAcquire {
+            match cur.read_u8()? {
+                0 => None,
+                1 => Some(read_end(&mut cur)?),
+                _ => return Err(Error::corruption("invalid split source bound flag")),
             }
-            _ => return Err(Error::corruption("invalid SplitFenceState end flag")),
+        } else {
+            None
         };
         cur.finish()?;
         Ok(Self {
+            role,
+            source_end_pk,
             epoch,
             owner_token,
             retired_op_watermark,

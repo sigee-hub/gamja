@@ -105,7 +105,7 @@ pub use key_cond::extract_key_condition_pk_value_token;
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
 pub use partition::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, SplitPurgePage,
-    SplitPurgeReq, SplitSealReq, gsi_partition_index,
+    SplitPurgeReq, SplitSealReq, SplitSealRole, gsi_partition_index,
 };
 pub use platform_client::PlatformTableClient;
 pub use ports::{

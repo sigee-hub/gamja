@@ -300,7 +300,7 @@ fn split_retired_op_watermark_blocks_delayed_first_seal_and_stale_target_import_
     let s = KeyScalar::String("s".into()).encode_order_key()?;
 
     // Finding 1: Abort/retire op 10 on unfenced source MUST persist retired_op_watermark = 10.
-    src.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 10, 0).with_op_id(10))?;
+    src.seal_split_range(&SplitSealReq::source_abort(tid, vec![], None, 10, 10))?;
     let state = src.split_state(tid)?;
     assert_eq!(state.owner_token, 0);
     assert_eq!(state.retired_op_watermark, 10);
@@ -372,9 +372,13 @@ fn split_retired_op_watermark_blocks_delayed_first_seal_and_stale_target_import_
         op_id: 20,
     })?;
     assert!(p.complete && p.purged == 2);
-    src.seal_split_range(
-        &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 20, 0).with_op_id(20),
-    )?;
+    src.seal_split_range(&SplitSealReq::source_release(
+        tid,
+        vec![],
+        Some(m.clone()),
+        20,
+        20,
+    ))?;
     // Once op 20 is retired on `src` and op 40 starts, delayed op 20 purge MUST fail closed.
     src.seal_split_range(
         &SplitSealReq::conditional(
@@ -423,7 +427,7 @@ fn split_target_binding_blocks_delayed_aborted_page_before_replacement_seal() ->
     assert_eq!(dst.split_state(tid)?.owner_token, 10);
 
     // Op 10 aborts in Preparing on `src` only; `dst` is never contacted during abort.
-    src.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 10, 0).with_op_id(10))?;
+    src.seal_split_range(&SplitSealReq::source_abort(tid, vec![], None, 10, 10))?;
     assert_eq!(dst.split_state(tid)?.owner_token, 10);
     assert_eq!(dst.split_state(tid)?.retired_op_watermark, 0);
 
@@ -816,10 +820,13 @@ fn split_purge_preserves_fence_guards_and_zero_residual_across_segments() -> Res
     assert_eq!(eng.table_metrics(tid)?.item_count, 10);
 
     // Retire op 42 -> replay with op 42 is an idempotent no-op; stale op 41 still fails closed.
-    eng.seal_split_range(
-        &SplitSealReq::conditional(tid, keep_start.clone(), Some(keep_end.clone()), 42, 0)
-            .with_op_id(42),
-    )?;
+    eng.seal_split_range(&SplitSealReq::source_release(
+        tid,
+        keep_start.clone(),
+        Some(keep_end.clone()),
+        42,
+        42,
+    ))?;
     let replay = eng.purge_fenced_out_split_range(&SplitPurgeReq {
         table_id: tid,
         keep_start_pk: keep_start.clone(),

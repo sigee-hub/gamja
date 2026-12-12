@@ -117,16 +117,13 @@ pub(crate) fn abort_and_unfence_split(
     // Only unfence if source is still owned by `op.owner_token` (or unfenced on the same range),
     // advancing `retired_op_watermark` to `op.op_id` so delayed first seals from a former leader
     // are rejected fail-closed.
-    source_client.seal_split_range(
-        &SplitSealReq::conditional(
-            op.table_id,
-            op.source_partition.start_key.clone(),
-            op.source_partition.end_key.clone(),
-            op.owner_token,
-            0,
-        )
-        .with_op_id(op.op_id),
-    )?;
+    source_client.seal_split_range(&SplitSealReq::source_abort(
+        op.table_id,
+        op.source_partition.start_key.clone(),
+        op.source_partition.end_key.clone(),
+        op.owner_token,
+        op.op_id,
+    ))?;
 
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,
@@ -167,16 +164,13 @@ pub(crate) fn finalize_committed_split(
 
     // Clear owner_token to 0 and advance retired_op_watermark while keeping [start_key, split_key),
     // permanently blocking any stale delayed unfence or purge for `op.op_id`.
-    source_client.seal_split_range(
-        &SplitSealReq::conditional(
-            op.table_id,
-            op.source_partition.start_key.clone(),
-            Some(op.split_key.clone()),
-            op.owner_token,
-            0,
-        )
-        .with_op_id(op.op_id),
-    )?;
+    source_client.seal_split_range(&SplitSealReq::source_release(
+        op.table_id,
+        op.source_partition.start_key.clone(),
+        Some(op.split_key.clone()),
+        op.owner_token,
+        op.op_id,
+    ))?;
 
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,

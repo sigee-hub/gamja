@@ -16,7 +16,10 @@ use crate::{
 };
 use contracts::{
     slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
-    table::{SplitPurgeReq, SplitSealReq, TableId, TableKey, split_fence_token_mismatch_error},
+    table::{
+        SplitPurgeReq, SplitSealReq, SplitSealRole, TableId, TableKey,
+        split_fence_token_mismatch_error,
+    },
 };
 use model::{Error, Result};
 
@@ -56,6 +59,12 @@ pub(super) fn bind_split_import_fence(
         fence.retired_op_watermark
     };
     let range_matches = fence.start_pk.as_slice() == start_pk && fence.end_pk.as_deref() == end_pk;
+    if fence.owner_token == op_id && (fence.role != SplitSealRole::TargetComplete || !range_matches)
+    {
+        return Err(Error::Conflict(
+            "split import differs from active target".into(),
+        ));
+    }
     if existed
         && fence.owner_token == op_id
         && fence.retired_op_watermark == next_retired
@@ -65,6 +74,8 @@ pub(super) fn bind_split_import_fence(
         return Ok(false);
     }
     fence.epoch = next_epoch;
+    fence.role = SplitSealRole::TargetComplete;
+    fence.source_end_pk = None;
     fence.owner_token = op_id;
     fence.retired_op_watermark = next_retired;
     fence.start_pk = start_pk.to_vec();
@@ -84,7 +95,7 @@ pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> R
             fence.retired_op_watermark,
         ));
     }
-    if fence.owner_token != op_id {
+    if fence.owner_token != op_id || fence.role != SplitSealRole::TargetComplete {
         return Err(split_fence_token_mismatch_error(op_id, fence.owner_token));
     }
     Ok(())
@@ -135,81 +146,86 @@ pub(super) fn apply_split_seal_transition(
     fence: &mut SplitFenceState,
     req: &SplitSealReq,
 ) -> Result<bool> {
-    if req.op_id == 0 {
-        if let Some(expected) = req.expected_owner_token {
-            if fence.owner_token == req.owner_token
-                && fence.start_pk == req.start_pk
-                && fence.end_pk == req.end_pk
-            {
-                return Ok(false);
+    let same_range = fence.start_pk == req.start_pk && fence.end_pk == req.end_pk;
+    let conflict = || Error::Conflict("split seal role, operation or range mismatch".into());
+    match req.role {
+        SplitSealRole::Local => {
+            if req.op_id != 0 {
+                return Err(conflict());
             }
-            if fence.owner_token != expected {
+            if let Some(expected) = req.expected_owner_token {
+                if fence.owner_token == req.owner_token && same_range {
+                    return Ok(false);
+                }
+                if fence.owner_token != expected {
+                    return Err(split_fence_token_mismatch_error(
+                        expected,
+                        fence.owner_token,
+                    ));
+                }
+            }
+        }
+        SplitSealRole::SourceAcquire => {
+            if req.op_id <= fence.retired_op_watermark
+                || req.owner_token != req.op_id
+                || req.expected_owner_token != Some(0)
+            {
+                return Err(conflict());
+            }
+            if fence.owner_token != 0 {
+                if fence.role == req.role && fence.owner_token == req.op_id && same_range {
+                    return Ok(false);
+                }
+                return Err(split_fence_token_mismatch_error(0, fence.owner_token));
+            }
+        }
+        role => {
+            if req.op_id == 0 || req.owner_token != 0 || req.expected_owner_token != Some(req.op_id)
+            {
+                return Err(conflict());
+            }
+            if req.op_id <= fence.retired_op_watermark {
+                if fence.owner_token == 0
+                    && fence.retired_op_watermark == req.op_id
+                    && fence.role == role
+                    && same_range
+                {
+                    return Ok(false);
+                }
                 return Err(split_fence_token_mismatch_error(
-                    expected,
-                    fence.owner_token,
+                    req.op_id,
+                    fence.retired_op_watermark,
                 ));
             }
+            let owns_source =
+                fence.role == SplitSealRole::SourceAcquire && fence.owner_token == req.op_id;
+            let authorized = match role {
+                // The controller commits abort before issuing this request. Only an
+                // untouched source may retire without first acquiring the fence.
+                SplitSealRole::SourceAbort => {
+                    (fence.owner_token == 0 && same_range)
+                        || (owns_source
+                            && fence.start_pk == req.start_pk
+                            && fence.source_end_pk == req.end_pk)
+                }
+                SplitSealRole::SourceRelease => owns_source && same_range,
+                SplitSealRole::TargetComplete => {
+                    fence.role == role && fence.owner_token == req.op_id && same_range
+                }
+                _ => false,
+            };
+            if !authorized {
+                return Err(conflict());
+            }
+            fence.retired_op_watermark = req.op_id;
         }
-        fence.epoch = fence.epoch.saturating_add(1);
-        fence.owner_token = req.owner_token;
-        fence.start_pk = req.start_pk.clone();
-        fence.end_pk = req.end_pk.clone();
-        return Ok(true);
     }
-
-    if req.owner_token == 0 {
-        // Retiring seal: target seal, abort unfence, or post-purge source release.
-        if fence.owner_token == 0
-            && fence.retired_op_watermark == req.op_id
-            && fence.start_pk == req.start_pk
-            && fence.end_pk == req.end_pk
-        {
-            return Ok(false);
-        }
-        if req.op_id <= fence.retired_op_watermark {
-            return Err(split_fence_token_mismatch_error(
-                req.op_id,
-                fence.retired_op_watermark,
-            ));
-        }
-        let expected = req.expected_owner_token.unwrap_or(0);
-        let unsealed_same_range =
-            fence.owner_token == 0 && fence.start_pk == req.start_pk && fence.end_pk == req.end_pk;
-        if fence.owner_token != expected && !unsealed_same_range {
-            return Err(split_fence_token_mismatch_error(
-                expected,
-                fence.owner_token,
-            ));
-        }
-        fence.epoch = fence.epoch.saturating_add(1);
-        fence.owner_token = 0;
-        fence.retired_op_watermark = fence.retired_op_watermark.max(req.op_id);
-        fence.start_pk = req.start_pk.clone();
-        fence.end_pk = req.end_pk.clone();
-        return Ok(true);
-    }
-
-    // Acquiring seal (`req.owner_token > 0`): first source seal.
-    if req.op_id <= fence.retired_op_watermark {
-        return Err(split_fence_token_mismatch_error(
-            req.op_id,
-            fence.retired_op_watermark,
-        ));
-    }
-    if fence.owner_token == req.owner_token
-        && fence.start_pk == req.start_pk
-        && fence.end_pk == req.end_pk
-    {
-        return Ok(false);
-    }
-    if let Some(expected) = req.expected_owner_token
-        && fence.owner_token != expected
-    {
-        return Err(split_fence_token_mismatch_error(
-            expected,
-            fence.owner_token,
-        ));
-    }
+    fence.source_end_pk = if req.role == SplitSealRole::SourceAcquire {
+        fence.end_pk.take()
+    } else {
+        None
+    };
+    fence.role = req.role;
     fence.epoch = fence.epoch.saturating_add(1);
     fence.owner_token = req.owner_token;
     fence.start_pk = req.start_pk.clone();

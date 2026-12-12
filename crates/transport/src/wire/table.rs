@@ -2,8 +2,8 @@
 //! and helper constants for `/v1/table/*` routes.
 
 use contracts::table::{
-    MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq, TableId,
-    TableSchema, decode_table_schema, encode_table_schema,
+    MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq,
+    SplitSealRole, TableId, TableSchema, decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -138,6 +138,7 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             }
             out.extend_from_slice(&req.owner_token.to_be_bytes());
             out.extend_from_slice(&req.op_id.to_be_bytes());
+            out.push(req.role as u8);
         }
         TableSplitRequest::PurgeFencedOutSplitRange(req) => {
             out.push(CMD_PURGE_SPLIT_RANGE);
@@ -230,6 +231,7 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
             let owner_token = take_u64(&mut cur)?;
             let op_id = take_u64(&mut cur)?;
             TableSplitRequest::SealSplitRange(SplitSealReq {
+                role: SplitSealRole::try_from(take_u8(&mut cur)?)?,
                 table_id,
                 start_pk,
                 end_pk,

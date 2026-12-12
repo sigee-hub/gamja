@@ -305,18 +305,250 @@ fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
         );
         let retry = engine.purge_fenced_out_split_range(&req)?;
         assert!(retry.complete && retry.purged == 0);
-        engine.seal_split_range(
-            &SplitSealReq::conditional(tid, vec![], req.keep_end_pk.clone(), req.op_id, 0)
-                .with_op_id(req.op_id),
-        )?;
+        engine.seal_split_range(&SplitSealReq::source_release(
+            tid,
+            vec![],
+            req.keep_end_pk.clone(),
+            req.op_id,
+            req.op_id,
+        ))?;
     }
     let retained = vec![vec![tkey("a", Some(1)), tkey("b", Some(1))]; cluster.shard_count()];
     assert_primary_to_follower_failover_parity(&mut cluster, tid, &retained)?;
     assert_rejected_purges(&cluster, &req)?;
     for engine in &cluster.primary_engines {
+        let state = engine.split_state(tid)?;
+        let release = SplitSealReq::source_release(
+            tid,
+            vec![],
+            req.keep_end_pk.clone(),
+            req.op_id,
+            req.op_id,
+        );
+        assert_eq!(engine.seal_split_range(&release)?, state.epoch);
+        assert!(matches!(
+            engine.seal_split_range(&SplitSealReq::target_seal(
+                tid,
+                vec![],
+                req.keep_end_pk.clone(),
+                req.op_id
+            )),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(engine.split_state(tid)?, state);
         let replay = engine.purge_fenced_out_split_range(&req)?;
         assert!(replay.complete && replay.purged == 0);
         assert_eq!(engine.table_metrics(tid)?.item_count, 2);
+        engine.delete_table(tid)?;
+    }
+    cluster.slab.seal_active_slab()?;
+    cluster.slab.compact()?;
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)
+}
+
+fn check_seal_replays(
+    cluster: &K4TableCluster,
+    exact: &SplitSealReq,
+    rejected: &[SplitSealReq],
+) -> Result<()> {
+    let tid = exact.table_id;
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        let state = engine.split_state(tid)?;
+        assert_eq!(state.retired_op_watermark, exact.op_id);
+        assert_eq!(state.owner_token, 0);
+        assert_eq!(state.role, exact.role);
+        assert_eq!(state.start_pk, exact.start_pk);
+        assert_eq!(state.end_pk, exact.end_pk);
+        let primary = cluster.primary_stores[s].generation()?;
+        let follower = cluster.follower_stores[s].generation()?;
+        assert_eq!(engine.seal_split_range(exact)?, state.epoch);
+        for request in rejected {
+            assert!(
+                matches!(engine.seal_split_range(request), Err(Error::Conflict(_))),
+                "{request:?}"
+            );
+        }
+        assert_eq!(engine.split_state(tid)?, state);
+        assert_eq!(cluster.follower_engines[s].split_state(tid)?, state);
+        assert_eq!(cluster.primary_stores[s].generation()?, primary);
+        assert_eq!(cluster.follower_stores[s].generation()?, follower);
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_source_abort_restores_only_the_acquired_range_after_takeover() -> Result<()> {
+    let mut cluster = K4TableCluster::new("bounded-source-abort")?;
+    let tid = TableId(18_905);
+    let schema = full_schema(tid, "hazel-inventory-812", QuantizationKind::Float32, 4, 4);
+    let key = |s: &str| KeyScalar::String(s.into()).encode_order_key();
+    let start = key("a")?;
+    let end = key("z")?;
+    let original = SplitSealReq::unconditional(tid, start.clone(), Some(end.clone()));
+    let acquire =
+        SplitSealReq::conditional(tid, start.clone(), Some(key("m")?), 0, 12).with_op_id(12);
+    let abort = |upper| SplitSealReq::source_abort(tid, start.clone(), upper, 12, 12);
+    let exact = abort(Some(end));
+    let rejected = [abort(None), abort(Some(key("zz")?)), abort(Some(key("t")?))];
+    for engine in &cluster.primary_engines {
+        engine.create_table(&schema)?;
+        engine.seal_split_range(&original)?;
+        engine.seal_split_range(&acquire)?;
+    }
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        let active = engine.split_state(tid)?;
+        assert_eq!(active.owner_token, 12);
+        assert_eq!(active.end_pk, acquire.end_pk);
+        let primary = cluster.primary_stores[s].generation()?;
+        let follower = cluster.follower_stores[s].generation()?;
+        assert_eq!(engine.seal_split_range(&acquire)?, active.epoch);
+        for req in &rejected {
+            assert!(
+                matches!(engine.seal_split_range(req), Err(Error::Conflict(_))),
+                "{req:?}"
+            );
+            assert_eq!(engine.split_state(tid)?, active);
+            assert_eq!(cluster.follower_engines[s].split_state(tid)?, active);
+            assert_eq!(cluster.primary_stores[s].generation()?, primary);
+            assert_eq!(cluster.follower_stores[s].generation()?, follower);
+        }
+        assert_eq!(engine.seal_split_range(&exact)?, active.epoch + 1);
+    }
+    cluster.restart();
+    check_seal_replays(&cluster, &exact, &rejected)?;
+    for engine in &cluster.primary_engines {
+        engine.delete_table(tid)?;
+    }
+    cluster.slab.seal_active_slab()?;
+    cluster.slab.compact()?;
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)
+}
+
+#[test]
+fn split_retirement_requires_role_and_import_ownership_after_takeover() -> Result<()> {
+    let mut cluster = K4TableCluster::new("seal-roles")?;
+    let tid = TableId(18_904);
+    let schema = full_schema(tid, "juniper-ledger-739", QuantizationKind::Float32, 4, 4);
+    let abort = |id| SplitSealReq::source_abort(tid, vec![], None, id, id);
+    let release = |id| SplitSealReq::source_release(tid, vec![], None, id, id);
+    let target = |id| SplitSealReq::target_seal(tid, vec![], None, id);
+    let mid = KeyScalar::String("juniper".into()).encode_order_key()?;
+    let acquire =
+        |id| SplitSealReq::conditional(tid, vec![], Some(mid.clone()), 0, id).with_op_id(id);
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.create_table(&schema)?;
+        let initial = engine.split_state(tid)?;
+        for req in [
+            target(11),
+            release(11),
+            target(0),
+            SplitSealReq::source_abort(tid, vec![], Some(mid.clone()), 11, 11),
+        ] {
+            assert!(matches!(
+                engine.seal_split_range(&req),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(engine.split_state(tid)?, initial);
+        }
+        assert_eq!(engine.seal_split_range(&abort(11))?, initial.epoch + 1);
+        assert_eq!(
+            cluster.follower_engines[s].split_state(tid)?,
+            engine.split_state(tid)?
+        );
+    }
+    let stale = [
+        acquire(11),
+        target(11),
+        release(11),
+        target(12),
+        release(12),
+    ];
+    check_seal_replays(&cluster, &abort(11), &stale)?;
+    cluster.restart();
+    check_seal_replays(&cluster, &abort(11), &stale)?;
+
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    check_seal_replays(&cluster, &abort(11), &stale)?;
+
+    let pk = "cypress-902";
+    let item = make_item(pk, 7, 29, "ledger", "custom entry", None, None);
+    put(&cluster.primary_engines[0], tid, item.clone())?;
+    let (page, next) =
+        cluster.primary_engines[0].export_range_snapshot_page(tid, &[], None, None, 64 * 1024)?;
+    assert!(next.is_none());
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.seal_split_range(&acquire(12))?;
+        assert!(matches!(
+            engine.seal_split_range(&SplitSealReq::target_seal(
+                tid,
+                vec![],
+                Some(mid.clone()),
+                12
+            )),
+            Err(Error::Conflict(_))
+        ));
+        engine.seal_split_range(&abort(12))?;
+        assert!(matches!(
+            engine.seal_split_range(&target(13)),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(engine.import_range_snapshot_for_op(&page, 13)?, 1);
+        let active = engine.split_state(tid)?;
+        assert_eq!(active.owner_token, 13);
+        assert_eq!(active.retired_op_watermark, 12);
+        assert_eq!(cluster.follower_engines[s].split_state(tid)?, active);
+        assert!(matches!(
+            cluster.follower_engines[s].seal_split_range(&target(13)),
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    let wrong_range = SplitSealReq::target_seal(tid, mid.clone(), None, 13);
+    let mut wrong_owner = target(13);
+    wrong_owner.expected_owner_token = Some(14);
+    let invalid = [
+        target(12),
+        target(14),
+        abort(13),
+        release(13),
+        wrong_range,
+        wrong_owner,
+    ];
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        let active = engine.split_state(tid)?;
+        assert_eq!(
+            get(engine, tid, tkey(pk, Some(7)), true)?,
+            Some(item.clone())
+        );
+        for req in &invalid {
+            assert!(matches!(
+                engine.seal_split_range(req),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(engine.split_state(tid)?, active);
+        }
+        assert_eq!(engine.seal_split_range(&target(13))?, active.epoch + 1);
+        assert_eq!(
+            cluster.follower_engines[s].split_state(tid)?,
+            engine.split_state(tid)?
+        );
+    }
+    check_seal_replays(&cluster, &target(13), &invalid)?;
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    check_seal_replays(&cluster, &target(13), &invalid)?;
+    for engine in &cluster.primary_engines {
+        assert!(matches!(
+            engine.import_range_snapshot_for_op(&page, 13),
+            Err(Error::Conflict(_))
+        ));
         engine.delete_table(tid)?;
     }
     cluster.slab.seal_active_slab()?;
