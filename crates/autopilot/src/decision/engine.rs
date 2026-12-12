@@ -22,10 +22,23 @@ pub use super::types::{
     EvaluateAlertContext, PrescriptionStatus, VerificationCheck, VerificationOutcome,
 };
 
+/// Immutable once installed. Editable rule sets cannot perform first-match selection.
+pub(super) struct ValidatedRules(RuleSet);
+
+impl ValidatedRules {
+    fn new(input: RuleSet) -> Result<Self, String> {
+        input.validate_and_clamp().map(Self)
+    }
+
+    pub(super) fn as_set(&self) -> &RuleSet {
+        &self.0
+    }
+}
+
 /// Pure-Rust deterministic rule engine with PolicyGate enforcement, Tier-1 verify/rollback,
 /// Tier-2 HumanApprovalCard issuance, and BLAKE3 audit logging.
 pub struct DecisionEngine {
-    rules: RuleSet,
+    rules: ValidatedRules,
     history: PrescriptionHistory,
 }
 
@@ -36,26 +49,29 @@ impl Default for DecisionEngine {
 }
 
 impl DecisionEngine {
-    pub fn new(rules: RuleSet) -> Self {
+    /// Reject invalid input before exposing an engine capable of matching rules.
+    pub fn new(rules: RuleSet) -> Result<Self, String> {
+        ValidatedRules::new(rules).map(Self::from_validated)
+    }
+
+    pub fn with_builtin_rules() -> Self {
+        Self::from_validated(ValidatedRules(RuleSet::default_builtin()))
+    }
+
+    fn from_validated(rules: ValidatedRules) -> Self {
         Self {
             rules,
             history: PrescriptionHistory::new(),
         }
     }
 
-    pub fn with_builtin_rules() -> Self {
-        Self::new(RuleSet::default_builtin())
-    }
-
     pub fn rules(&self) -> &RuleSet {
-        &self.rules
+        self.rules.as_set()
     }
 
-    pub fn reload_rules(&mut self, mut rules: RuleSet) -> Result<usize, String> {
-        rules.validate_and_clamp()?;
-        let count = rules.rules.len();
-        self.rules = rules;
-        Ok(count)
+    pub fn reload_rules(&mut self, rules: RuleSet) -> Result<usize, String> {
+        self.rules = ValidatedRules::new(rules)?;
+        Ok(self.rules().rules.len())
     }
 
     pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {

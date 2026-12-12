@@ -292,11 +292,27 @@ impl DecisionRule {
     }
 }
 
-/// Ordered, hot-reloadable collection of [`DecisionRule`]s.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Editable input. Only an engine with validated rules can select a match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RuleSet {
     pub version: u32,
     pub rules: Vec<DecisionRule>,
+}
+
+impl<'de> Deserialize<'de> for RuleSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "RuleSet")]
+        struct Input {
+            version: u32,
+            rules: Vec<DecisionRule>,
+        }
+
+        let Input { version, rules } = Input::deserialize(deserializer)?;
+        Self { version, rules }
+            .validate_and_clamp()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Default for RuleSet {
@@ -309,44 +325,38 @@ impl RuleSet {
     /// Built-in storage operational rules for scrub/GC lag, rebalance throttling,
     /// node degradation/sub-quorum failover, and tail-latency diagnostics.
     pub fn default_builtin() -> Self {
-        let mut set = Self {
+        Self {
             version: 1,
             rules: crate::decision::builtin::builtin_rules(),
-        };
-        set.sort_by_priority();
-        set
+        }
+        .validate_and_clamp()
+        .unwrap_or_else(|error| panic!("invalid built-in decision rules: {error}"))
     }
 
     /// Parse, validate, and clamp bounds on a JSON [`RuleSet`].
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let mut parsed: Self =
-            serde_json::from_str(json).map_err(|e| format!("invalid decision rules JSON: {e}"))?;
-        parsed.validate_and_clamp()?;
-        Ok(parsed)
+        serde_json::from_str(json).map_err(|e| format!("invalid decision rules JSON: {e}"))
     }
 
-    /// Validate all rule fields and clamp Tier-1 parameters via policy constants.
-    pub fn validate_and_clamp(&mut self) -> Result<(), String> {
+    /// Consume the candidate so a failed validation cannot publish partial changes.
+    pub fn validate_and_clamp(mut self) -> Result<Self, String> {
         if self.version == 0 {
             return Err("RuleSet version must be >= 1".to_owned());
         }
         let mut seen_ids = HashSet::with_capacity(self.rules.len());
         for rule in &mut self.rules {
             rule.validate_and_clamp()?;
-            if !seen_ids.insert(rule.rule_id.clone()) {
+            if !seen_ids.insert(rule.rule_id.as_str()) {
                 return Err(format!("duplicate DecisionRule id '{}'", rule.rule_id));
             }
         }
-        self.sort_by_priority();
-        Ok(())
-    }
 
-    fn sort_by_priority(&mut self) {
         self.rules.sort_by(|a, b| {
             b.priority
                 .cmp(&a.priority)
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
+        Ok(self)
     }
 }
 

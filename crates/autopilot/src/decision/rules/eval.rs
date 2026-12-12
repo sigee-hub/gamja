@@ -302,10 +302,11 @@ impl DecisionRule {
     }
 }
 
-impl RuleSet {
+impl crate::decision::engine::ValidatedRules {
     /// Select the highest-priority rule matching `features`.
     pub fn match_rule(&self, features: &ClusterFeatureVector) -> Option<&DecisionRule> {
-        self.rules.iter().find(|r| r.matches(features))
+        let RuleSet { rules, .. } = self.as_set();
+        rules.iter().find(|r| r.matches(features))
     }
 }
 

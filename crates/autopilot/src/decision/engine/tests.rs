@@ -108,7 +108,7 @@ fn rules() -> RuleSet {
 
 #[tokio::test]
 async fn nested_match_retains_metadata_and_partial_failure_after_reload() {
-    let mut engine = DecisionEngine::new(rules());
+    let mut engine = DecisionEngine::new(rules()).unwrap();
     let result = evaluate(&mut engine, "busy").await;
     assert_eq!(engine.rules(), &rules());
     engine.reload_rules(RuleSet::default_builtin()).unwrap();
@@ -140,4 +140,82 @@ async fn unmatched_alert_after_reload_records_only_default_advisory() {
     assert!(result.executed_tier1.is_empty());
     assert!(result.blocked_cards.is_empty());
     assert_eq!(engine.prescriptions(), &[result.prescription]);
+}
+
+#[tokio::test]
+async fn custom_advisories_select_by_priority_then_id_for_every_input_order() {
+    let mut template = rules().rules.remove(0);
+    template.condition = RuleCondition::KindContains {
+        value: "quartz-drift".into(),
+    };
+    let advisory = |id: &str, priority| DecisionRule {
+        rule_id: id.into(),
+        priority,
+        action: RuleActionSpec::Advisory {
+            recommendation: id.into(),
+        },
+        ..template.clone()
+    };
+    let candidates = [
+        advisory("a-low", 10),
+        advisory("z-high", 90),
+        advisory("m-high", 90),
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let input = RuleSet {
+            version: 2,
+            rules: order.map(|i| candidates[i].clone()).into(),
+        };
+        let decoded: RuleSet =
+            serde_json::from_value(serde_json::to_value(&input).unwrap()).unwrap();
+        let mut initial = DecisionEngine::new(input.clone()).unwrap();
+        let mut reloaded = DecisionEngine::default();
+        assert_eq!(reloaded.reload_rules(input), Ok(3));
+        assert_eq!(
+            decoded
+                .rules
+                .iter()
+                .map(|r| r.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-high", "z-high", "a-low"]
+        );
+        for engine in [&mut initial, &mut reloaded] {
+            assert_eq!(engine.rules(), &decoded);
+            assert_eq!(
+                evaluate(engine, "quartz-drift").await.prescription.rule_id,
+                "m-high"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_candidates_never_replace_the_active_catalog() {
+    let mut engine = DecisionEngine::new(rules()).unwrap();
+    let mut duplicate = rules();
+    duplicate.rules.push(duplicate.rules[0].clone());
+    let mut invalid_field = rules();
+    invalid_field.rules[0].confidence_pct = 0;
+    for input in [
+        RuleSet {
+            version: 0,
+            ..rules()
+        },
+        duplicate,
+        invalid_field,
+    ] {
+        let json = serde_json::to_string(&input).unwrap();
+        assert!(serde_json::from_str::<RuleSet>(&json).is_err());
+        assert!(RuleSet::from_json_str(&json).is_err());
+        assert!(DecisionEngine::new(input.clone()).is_err());
+        assert!(engine.reload_rules(input).is_err());
+        assert_eq!(engine.rules(), &rules());
+    }
 }
