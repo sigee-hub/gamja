@@ -7,7 +7,7 @@ use super::{
 use crate::{
     IdVaultService,
     idp::{
-        crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion, verify_totp_code},
+        crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion},
         oauth::IssueAuthCodeReq,
     },
 };
@@ -159,19 +159,19 @@ pub(crate) async fn handle_oauth_authorize(
         return Err(Error::Unauthorized);
     }
 
-    if let Some(sealed_totp) = &user.totp_sealed_b64 {
+    if let Some(sealed_totp) = user.totp_sealed_b64 {
         let code = v
             .get("totp_code")
             .and_then(Value::as_str)
             .ok_or(Error::Unauthorized)?;
-        let dek = svc.keys.tenant_dek(crate::tables::SYSTEM_TENANT)?;
-        let env = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed_totp)
-            .map_err(|_| Error::corruption("corrupt TOTP base64"))?;
-        let aad = format!("totp\0{tenant}\0{user_id}");
-        let secret = crate::crypto::open_aead(&dek, aad.as_bytes(), &env)?;
-        if !verify_totp_code(&secret, code) {
-            return Err(Error::Unauthorized);
-        }
+        let dir = svc.dir.clone();
+        let tenant = tenant.to_owned();
+        let user_id = user_id.to_owned();
+        let code = code.to_owned();
+        gateway_kit::runtime::spawn_blocking_mutation("consume user TOTP", move || {
+            dir.verify_user_totp(&tenant, &user_id, &sealed_totp, &code)
+        })
+        .await?;
     }
 
     svc.idp.issue_auth_code(&decode_authorize(v)?)
@@ -257,3 +257,6 @@ fn req_map<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::InvalidArgument(format!("missing parameter: {k}").into()))
 }
+
+#[cfg(test)]
+mod totp_tests;
