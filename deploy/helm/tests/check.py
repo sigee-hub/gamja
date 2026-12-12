@@ -1363,6 +1363,14 @@ def main():
             "metricsCIDRs": ["10.240.99.0/24"],
         },
     })
+    agent_toml = tomllib.loads(config_map(production)["agent.toml"])
+    assert agent_toml["s3_function_endpoint"] == "https://test-gamja-gw-function:8087", agent_toml.get("s3_function_endpoint")
+    function_from_agent = one(production, "NetworkPolicy", suffix="-gw-function-from-agent")["spec"]
+    assert function_from_agent["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "gw-function"
+    (function_ingress,) = function_from_agent["ingress"]
+    (function_source,) = function_ingress["from"]
+    assert function_source["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "agent"
+    assert function_ingress["ports"] == [{"port": 8087, "protocol": "TCP"}], function_ingress
     function_egress = one(production, "NetworkPolicy", suffix="-gw-function-egress")["spec"]["egress"]
     id_vault_egress = [
         rule["ports"]

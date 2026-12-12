@@ -381,4 +381,25 @@ pub trait QuorumReplica: Send + Sync {
 
     /// Return committed batches strictly after `request.after_order` for catch-up sync.
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply>;
+
+    /// Deterministically apply a batch of replace-at-slot `SupersedeDescriptor` commands without
+    /// consuming free journal ring slots.
+    fn supersede_descriptors(
+        &self,
+        _request: &super::SupersedeDescriptorsRequest,
+    ) -> Result<super::SupersedeDescriptorsReply> {
+        Err(Error::Conflict(
+            "replica does not support descriptor supersede".into(),
+        ))
+    }
+
+    /// Durably record the v2 descriptor format stamp if and only if zero v1 slots remain.
+    fn stamp_descriptor_format(
+        &self,
+        _request: super::StampDescriptorFormatRequest,
+    ) -> Result<super::StampDescriptorFormatReply> {
+        Err(Error::Conflict(
+            "replica does not support descriptor format stamping".into(),
+        ))
+    }
 }

@@ -13,6 +13,8 @@ pub(in crate::journal) const CHECKPOINT_KEY_BYTES: usize = 20;
 pub(in crate::journal) const CURSOR_VALUE_BYTES: usize = 32;
 pub(in crate::journal) const BATCH_HEAD_PREFIX_BYTES: usize = 19;
 pub(in crate::journal) const BATCH_HEAD_KEY_BYTES: usize = 27;
+pub(in crate::journal) const SLOT_OVERRIDE_PREFIX_BYTES: usize = 19;
+pub(in crate::journal) const SLOT_OVERRIDE_KEY_BYTES: usize = 27;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {

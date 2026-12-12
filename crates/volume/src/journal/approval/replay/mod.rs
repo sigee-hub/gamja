@@ -4,8 +4,10 @@ mod journal;
 mod lane;
 mod log;
 mod merge;
+mod supersede;
 
 pub use log::{LogEntry, LogRead, LogReadCursor};
+pub use supersede::{ActiveSlot, SlotReplacement};
 
 use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
@@ -14,7 +16,7 @@ use merge::derive_operation_id;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fences for checkpoint & replication gates.
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
@@ -96,6 +98,7 @@ pub struct Payload<'a> {
     shard: &'a Shard,
     extent: Extent,
     sequence: u64,
+    override_payload: Option<Arc<[u8]>>,
 }
 
 impl Payload<'_> {
@@ -129,16 +132,46 @@ impl Payload<'_> {
     }
 
     pub fn read(&self, output: &mut [u8]) -> Result<()> {
+        if let Some(bytes) = &self.override_payload {
+            if bytes.len() != output.len() {
+                return Err(Error::InvalidArgument(
+                    "shard payload length differs".into(),
+                ));
+            }
+            if *blake3::hash(bytes).as_bytes() != self.extent.hash() {
+                return Err(Error::corruption("published payload digest differs"));
+            }
+            output.copy_from_slice(bytes);
+            return Ok(());
+        }
         self.shard.read_payload(self.extent, output)
     }
 
     /// The caller verifies the frame digest for a partial read.
     pub fn read_part(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        if let Some(bytes) = &self.override_payload {
+            let start = usize::try_from(offset).map_err(|_| {
+                Error::InvalidArgument("shard extent identity or range differs".into())
+            })?;
+            let end = start.checked_add(output.len()).ok_or_else(|| {
+                Error::InvalidArgument("shard extent identity or range differs".into())
+            })?;
+            let slice = bytes.get(start..end).ok_or_else(|| {
+                Error::InvalidArgument("shard extent identity or range differs".into())
+            })?;
+            output.copy_from_slice(slice);
+            return Ok(());
+        }
         self.shard.read_part(self.extent, offset, output)
     }
 
     /// Resolve an immutable reference without copying the payload into the COW tree.
     pub fn segment_address(&self, offset: u64, bytes: usize) -> Result<crate::Address> {
+        if self.override_payload.is_some() {
+            return Err(Error::InvalidArgument(
+                "overridden journal payload has no segment address".into(),
+            ));
+        }
         self.shard.segment_address(self.extent, offset, bytes)
     }
 }

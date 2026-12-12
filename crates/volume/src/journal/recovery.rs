@@ -138,6 +138,7 @@ impl Shard {
     pub(super) fn recover(&self, checkpointed: Cursor) -> Result<Cursor> {
         self.settle_removal(checkpointed)?;
         self.retire_residual_heads(checkpointed.sequence)?;
+        self.retire_residual_overrides(checkpointed.sequence)?;
         let mut slots: [Option<Record>; SLOTS as usize] = std::array::from_fn(|_| None);
         let valid_len = self.load_slot_window(checkpointed.sequence, &mut slots)?;
 

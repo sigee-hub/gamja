@@ -62,6 +62,8 @@ define_magics! {
     VolumeJournalSegment => b"GJSEG001",
     /// Volume journal record header (`crates/volume/src/journal/format.rs`).
     VolumeJournalRecord => b"GJREC002",
+    /// Volume journal COW slot-override record (`crates/volume/src/journal/override_slot.rs`).
+    VolumeJournalSlotOverride => b"GJSOV001",
     /// Volume local approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
     VolumeApprovalDecision => b"GJA1",
     /// Volume replicated approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
@@ -118,6 +120,8 @@ define_magics! {
     BranchRef => b"GJBR01",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
+    /// Durable commit-time S3 object-event outbox record (`crates/contracts/src/s3_events/codec.rs`).
+    S3ObjectEvent => b"GJS3EV01",
 
     // --- Vector indexes (crates/vector) ---
     /// Sparse BM25 block-max WAND posting block (`crates/vector/src/sparse/codec.rs`).
@@ -190,6 +194,8 @@ define_magics! {
     PoolWormObject => b"WMO1",
     /// Pool object journal Tier 1 approval mutation tag (`crates/pool/src/objects/journal/mod.rs`).
     PoolObjectJournal => b"OBJ2",
+    /// Pool S3 approval descriptor v2 format stamp (`crates/pool/src/objects/journal/migration.rs`).
+    PoolS3DescriptorV2Stamp => b"GJSDV2ST",
     /// Pool block Tier 1 approval mutation tag (`crates/pool/src/block/approval/record.rs`).
     PoolBlockApproval => b"BLK1",
     /// Pool block Tier 1 approval sector reference header (`crates/pool/src/block/approval/record.rs`).
@@ -407,7 +413,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 119);
+        assert_eq!(Magic::ALL.len(), 122);
     }
 
     #[test]

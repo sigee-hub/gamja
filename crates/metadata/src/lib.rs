@@ -7,6 +7,7 @@ mod native;
 pub use native::{NativeCommit, NativeObjectTarget};
 mod operation;
 mod outbox;
+mod s3_events;
 #[cfg(test)]
 mod tests;
 pub use database::MetadataStore;

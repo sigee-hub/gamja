@@ -730,3 +730,214 @@ fn settle_pending_backoff_resolves_writer_contention_and_preserves_empty_bound()
     assert!(rt.pending_status()?.is_empty());
     Ok(())
 }
+
+struct S3ApprovalSubscriber(DatasetId);
+
+impl contracts::s3_events::S3EventSubscriberLookup for S3ApprovalSubscriber {
+    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Result<Option<Arc<str>>> {
+        Ok((dataset == self.0).then(|| Arc::from("approval-replay")))
+    }
+
+    fn current_principal(&self) -> Option<String> {
+        contracts::shield::current_caller_principal()
+    }
+}
+
+#[test]
+fn s3_outbox_checkpoint_busy_preserves_owned_guard_and_replays_owner_and_principal() -> Result<()> {
+    use contracts::s3_events::{
+        S3EventOwner, decode_s3_object_event, encode_s3_event_key, with_publication_owner,
+    };
+    use std::{cell::RefCell, sync::mpsc};
+
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::default();
+    let (path, rt) = open_rt(dir.path(), "s3-approval", 128 << 20, limits.clone())?;
+    let dataset = DatasetId(7);
+    rt.pool()
+        .metadata
+        .attach_s3_event_subscribers(Arc::new(S3ApprovalSubscriber(dataset)));
+    let workers = DispatchWorkers::start(&rt, 1);
+    let owner = S3EventOwner::Verified {
+        namespace: "bucket-account".to_owned(),
+        bucket_generation: "7:4:3".to_owned(),
+    };
+    with_publication_owner(owner.clone(), || {
+        contracts::shield::with_caller_principal("verified-caller", || {
+            rt.user_objects().put_object_bytes(
+                dataset,
+                "replayed",
+                b"payload",
+                ObjectCondition::Any,
+                &[],
+            )
+        })
+    })?;
+    assert_eq!(rt.pending_status()?.total, 1);
+    workers.shutdown()?;
+    drop(rt);
+
+    let rt = Runtime::open(std::slice::from_ref(&path), limits)?;
+    let sequencer = rt.pool().metadata.s3_event_sequencer();
+    let key = encode_s3_event_key(1);
+    thread::scope(|scope| -> Result<()> {
+        let (staged, wait_staged) = mpsc::sync_channel(0);
+        let (release, wait_release) = mpsc::sync_channel(0);
+        let active_rt = &rt;
+        let active = scope.spawn(move || -> Result<_> {
+            let rt = active_rt;
+            let shared = &rt.bound.shared;
+            shared.executor.checkpoint_prepared(
+                1,
+                |_| Ok(RefCell::new(Vec::new())),
+                |guards, tx, payload, record, decision| {
+                    let staged_tx = crate::object_approval::checkpoint(
+                        tx,
+                        rt.pool(),
+                        payload,
+                        record,
+                        decision,
+                        &mut guards.borrow_mut(),
+                    )?;
+                    staged.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    Ok(staged_tx)
+                },
+                |cut| shared.objects.retire(cut),
+            )
+        });
+        wait_staged.recv_timeout(Duration::from_secs(10)).unwrap();
+        let busy = rt.checkpoint(1);
+        let upper_while_busy = sequencer.safe_upper_bound();
+        let visible_while_busy = rt.pool().raw_store().get(&key)?;
+        release.send(()).unwrap();
+        assert_eq!(active.join().unwrap()?.count(), 1);
+        assert!(busy.is_err_and(|err| ApprovalJournal::is_checkpoint_busy(&err)));
+        assert_eq!(upper_while_busy, 1);
+        assert!(visible_while_busy.is_none());
+        Ok(())
+    })?;
+    assert_eq!(sequencer.safe_upper_bound(), 2);
+    let event = decode_s3_object_event(&rt.pool().raw_store().get(&key)?.unwrap())?;
+    assert_eq!(event.dataset, dataset);
+    assert_eq!(event.bucket, "approval-replay");
+    assert_eq!(event.principal, "verified-caller");
+    assert_eq!(event.owner, owner);
+    assert_eq!(event.key, "replayed");
+    Ok(())
+}
+
+#[test]
+fn s3_outbox_promotion_incorporates_replicated_cursor_and_pending_event() -> Result<()> {
+    use contracts::s3_events::{
+        ObjectCreatedKind, S3_EVENT_SUBSCRIBER_FUNCTION, S3ObjectEvent, S3ObjectEventKind,
+        decode_s3_object_event, encode_s3_event_cursor_key, encode_s3_event_cursor_value,
+        encode_s3_event_key, encode_s3_object_event,
+    };
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::default();
+    let (_, primary) = open_rt(dir.path(), "leader", 128 << 20, limits.clone())?;
+    let (_, follower) = open_rt(dir.path(), "follower", 128 << 20, limits)?;
+    follower.set_follower_mode();
+    let (group, rep_p, rep_f) = (grp_id(29), rep_id(1), rep_id(2));
+    let follower_apply = Arc::new(ReplicaApplier::new(
+        group,
+        rep_f,
+        follower.clone(),
+        Arc::new(ReplState::new(follower.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("flog"),
+            follower.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let coordinator = QuorumCoordinator::new(
+        QuorumConfig::new(group, rep_p, AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: rep_f,
+            node: "follower".into(),
+            client: follower_apply.clone(),
+        }],
+        Arc::new(ReplState::new(primary.pool().raw_store())),
+        ReplicatedLog::new(
+            group,
+            rep_p,
+            &(primary.clone() as Arc<dyn ApprovalApplyPort>),
+            Arc::new(CatchupLog::open(
+                dir.path().join("plog"),
+                primary.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?,
+    )?;
+    primary.attach_quorum(coordinator.clone())?;
+    let workers = DispatchWorkers::start(&primary, 1);
+    let cursor = encode_s3_event_cursor_key(S3_EVENT_SUBSCRIBER_FUNCTION);
+    let dataset = DatasetId(7);
+    let pending = encode_s3_event_key(101);
+    let pending_event = S3ObjectEvent {
+        owner: contracts::s3_events::S3EventOwner::Unverified,
+        seq: 101,
+        dataset,
+        bucket: "approval-replay".into(),
+        key: "pending".into(),
+        version_id: None,
+        etag: None,
+        content_type: None,
+        size: 1,
+        event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put),
+        principal: "verified-caller".into(),
+        at_ms: 1,
+    };
+    let pending_value = encode_s3_object_event(&pending_event)?;
+    primary.commit_table_kv_batch(
+        DatasetId::SYSTEM.0,
+        encode_tkv1(&[
+            (1, &cursor, &encode_s3_event_cursor_value(100)),
+            (1, &pending, &pending_value),
+        ]),
+    )?;
+    primary.commit_table_kv_batch(
+        DatasetId::SYSTEM.0,
+        encode_tkv1(&[(1, &cursor, &encode_s3_event_cursor_value(100))]),
+    )?;
+    assert_eq!(
+        follower
+            .pool()
+            .metadata
+            .s3_event_sequencer()
+            .safe_upper_bound(),
+        1
+    );
+    assert!(follower.pool().raw_store().get(&pending)?.is_some());
+    workers.shutdown()?;
+    coordinator.shutdown();
+
+    let term = AuthorityTerm(2);
+    follower_apply.promote_to_term(term, 0)?;
+    let promoted =
+        follower_apply.assume_leadership(QuorumConfig::new(group, rep_f, term), Vec::new())?;
+    assert!(follower.replace_quorum(promoted.clone())?.is_none());
+    follower
+        .pool()
+        .metadata
+        .attach_s3_event_subscribers(Arc::new(S3ApprovalSubscriber(dataset)));
+    let workers = DispatchWorkers::start(&follower, 1);
+    follower.user_objects().put_object_bytes(
+        dataset,
+        "post-promotion",
+        b"published",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    assert!(follower.checkpoint(16)? > 0);
+    let store = follower.pool().raw_store();
+    let retained = decode_s3_object_event(&store.get(&pending)?.unwrap())?;
+    assert_eq!(retained, pending_event);
+    let new_event = decode_s3_object_event(&store.get(&encode_s3_event_key(102))?.unwrap())?;
+    assert_eq!(new_event.seq, 102);
+    assert_eq!(new_event.key, "post-promotion");
+    workers.shutdown()?;
+    promoted.shutdown();
+    Ok(())
+}

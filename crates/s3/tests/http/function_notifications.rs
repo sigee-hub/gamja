@@ -46,34 +46,22 @@ impl SqsEventDispatcher for RecordingSqs {
 #[derive(Default)]
 struct RecordingFunctionDispatcher {
     allowed_pairs: parking_lot::Mutex<HashSet<(String, String)>>,
-    events: parking_lot::Mutex<Vec<(String, String, String, String)>>,
+    validations: parking_lot::Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait]
 impl FunctionEventDispatcher for RecordingFunctionDispatcher {
-    async fn dispatch_s3_event(
-        &self,
-        function_arn: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-        payload_json: String,
-        _trace: Option<s3::notification::S3DispatchTrace>,
-    ) -> std::result::Result<(), String> {
-        self.events.lock().push((
-            function_arn.to_owned(),
-            source_bucket_arn.to_owned(),
-            source_namespace.to_owned(),
-            payload_json,
-        ));
-        Ok(())
-    }
-
     async fn validate_s3_trigger(
         &self,
         function_arn: &str,
         source_bucket_arn: &str,
-        _source_namespace: &str,
+        source_namespace: &str,
     ) -> std::result::Result<(), String> {
+        self.validations.lock().push((
+            function_arn.to_owned(),
+            source_bucket_arn.to_owned(),
+            source_namespace.to_owned(),
+        ));
         if self
             .allowed_pairs
             .lock()
@@ -285,59 +273,9 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
         200
     );
 
-    // Verify all 5 matching Function events with v2.1 JSON schema.
-    let fn_events = fn_disp.events.lock().clone();
-    assert_eq!(
-        fn_events.len(),
-        5,
-        "expected exactly 5 matching function events"
-    );
-    let expected = [
-        ("ObjectCreated:Put", "in/a.jpg"),
-        ("ObjectCreated:Copy", "in/copy.jpg"),
-        ("ObjectCreated:CompleteMultipartUpload", "in/mp.jpg"),
-        ("ObjectRemoved:Delete", "in/a.jpg"),
-        ("ObjectRemoved:Delete", "in/copy.jpg"),
-    ];
-    let (internal_fn_arn, internal_bucket_arn) = internal_pair(fn_arn, "test-bucket");
-    assert_eq!(internal_bucket_arn, "arn:gamja:s3:::test-bucket");
-    for ((arn, bucket_arn, ns, payload), (exp_event, exp_key)) in fn_events.iter().zip(expected) {
-        assert_eq!(*arn, internal_fn_arn);
-        assert_eq!(*bucket_arn, internal_bucket_arn);
-        assert_eq!(ns, "root");
-        let parsed: Value = serde_json::from_str(payload).unwrap();
-        let rec = &parsed["Records"][0];
-        assert_eq!(rec["eventVersion"], "2.1");
-        assert_eq!(rec["eventSource"], "aws:s3");
-        assert_eq!(rec["eventName"], exp_event);
-        assert_eq!(rec["s3"]["configurationId"], "fn-trigger");
-        assert_eq!(rec["s3"]["bucket"]["name"], "test-bucket");
-        assert_eq!(rec["s3"]["bucket"]["arn"], "arn:aws:s3:::test-bucket");
-        assert_eq!(rec["s3"]["bucket"]["ownerIdentity"]["principalId"], "root");
-        assert_eq!(rec["s3"]["object"]["key"], exp_key.replace('/', "%2F"));
-        assert!(
-            rec["requestParameters"]["sourceIPAddress"]
-                .as_str()
-                .is_some(),
-            "missing requestParameters.sourceIPAddress"
-        );
-        assert!(
-            !rec["responseElements"]["x-amz-request-id"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty(),
-            "missing responseElements.x-amz-request-id"
-        );
-        assert!(
-            !rec["responseElements"]["x-amz-id-2"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty(),
-            "missing responseElements.x-amz-id-2"
-        );
-    }
-
-    // Verify SQS received both PutObject events with existing SQS payload preserved (no regression).
+    // Function event delivery is owned by `gamja-agent`'s durable commit-time outbox (#1472);
+    // `crates/s3` only validates destination permissions on PUT ?notification and preserves SQS.
+    assert_eq!(fn_disp.validations.lock().len(), 1);
     let sqs_events = sqs.0.lock().clone();
     assert_eq!(sqs_events.len(), 2);
     let sqs_parsed: Value = serde_json::from_str(&sqs_events[0].2).unwrap();
@@ -347,8 +285,9 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
 }
 
 #[tokio::test]
-async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
+async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
     let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
+    let sqs = Arc::new(RecordingSqs::default());
     let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
     fn_disp
         .allowed_pairs
@@ -357,14 +296,21 @@ async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
+        cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
         cfg.security.function_dispatcher =
             Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
     })
     .await;
 
-    let xml = notification_xml(fn_arn, None);
+    let xml = b"<NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+        <QueueConfiguration>\
+          <Id>sqs-del</Id>\
+          <Queue>arn:aws:sqs:us-east-1:root:events</Queue>\
+          <Event>s3:ObjectRemoved:Delete</Event>\
+        </QueueConfiguration>\
+        </NotificationConfiguration>";
     assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", &xml, &[]).await,
+        srv.st("PUT", "/test-bucket?notification", xml, &[]).await,
         200
     );
     assert_eq!(
@@ -376,9 +322,8 @@ async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
         srv.st("PUT", "/test-bucket/in/quiet.jpg", b"q", &[]).await,
         200
     );
-    fn_disp.events.lock().clear();
 
-    // Verbose batch delete emits Function event and includes <Deleted>.
+    // Verbose batch delete emits SQS event and includes <Deleted>.
     let verbose_xml =
         b"<Delete><Quiet>false</Quiet><Object><Key>in/verbose.jpg</Key></Object></Delete>";
     let verbose_md5 = base64::Engine::encode(
@@ -396,7 +341,7 @@ async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
     assert_eq!(verbose_resp.status, 200);
     assert!(String::from_utf8_lossy(&verbose_resp.body).contains("<Deleted>"));
 
-    // Quiet batch delete omits <Deleted> from XML response but STILL emits Function event.
+    // Quiet batch delete omits <Deleted> from XML response but STILL emits SQS event.
     let quiet_xml = b"<Delete><Quiet>true</Quiet><Object><Key>in/quiet.jpg</Key></Object></Delete>";
     let quiet_md5 = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
@@ -413,16 +358,16 @@ async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
     assert_eq!(quiet_resp.status, 200);
     assert!(!String::from_utf8_lossy(&quiet_resp.body).contains("<Deleted>"));
 
-    let events = fn_disp.events.lock().clone();
+    let events = sqs.0.lock().clone();
     assert_eq!(
         events.len(),
         2,
-        "both verbose and quiet deletes must emit events"
+        "both verbose and quiet deletes must emit SQS events"
     );
     let keys: Vec<String> = events
         .iter()
         .map(|e| {
-            let v: Value = serde_json::from_str(&e.3).unwrap();
+            let v: Value = serde_json::from_str(&e.2).unwrap();
             v["Records"][0]["s3"]["object"]["key"]
                 .as_str()
                 .unwrap()
@@ -566,7 +511,6 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
         srv.st("PUT", "/test-bucket/in/before.jpg", b"1", &[]).await,
         200
     );
-    assert_eq!(fn_disp.events.lock().len(), 1);
     assert_eq!(sqs.0.lock().len(), 1);
 
     // Delete and recreate the same bucket name (new bucket instance revision).
@@ -582,16 +526,10 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
     );
     assert!(body.contains("arn:aws:sqs:us-east-1:000000000000:events"));
 
-    // Writing to the recreated bucket must NOT invoke the deleted bucket's Function trigger,
-    // while existing SQS behavior is preserved.
+    // Writing to the recreated bucket preserves existing SQS behavior.
     assert_eq!(
         srv.st("PUT", "/test-bucket/in/after.jpg", b"2", &[]).await,
         200
-    );
-    assert_eq!(
-        fn_disp.events.lock().len(),
-        1,
-        "recreated bucket must not fire stale function subscription"
     );
     assert_eq!(sqs.0.lock().len(), 2, "SQS behavior must remain unchanged");
 
@@ -655,56 +593,30 @@ async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notifica
     );
 
     // 4. If ownership becomes unverified (bucket instance mismatches active owner record),
-    //    object write succeeds (200) while notification is skipped and failure counter increments.
-    let failures_before = s3::notification::function_notification_failures();
+    //    GET ?notification strips the stale function rule and re-PUT fails closed (400).
     dir.recreate("test-bucket"); // live instance is now "1:2", owner record still points to "1:1"
+    let got = srv.get("/test-bucket?notification").await;
+    assert_eq!(got.status, 200);
+    assert!(!String::from_utf8_lossy(&got.body).contains(":function:thumb"));
     assert_eq!(
-        srv.st("PUT", "/test-bucket/in/x.jpg", b"data", &[]).await,
-        200
-    );
-    assert_eq!(fn_disp.events.lock().len(), 0);
-    assert!(
-        s3::notification::function_notification_failures() > failures_before,
-        "expected skipped notification to record a failure"
+        srv.st("PUT", "/test-bucket?notification", &xml, &[]).await,
+        400
     );
 
     srv.stop().await;
 }
 
 /// Real signer + real verifier + real resource-policy evaluator dispatcher exercising
-/// the signed S3-to-Function protocol end to end.
+/// the signed S3-to-Function `DryRun` validation protocol end to end.
 struct SignedGatewayVerifierDispatcher {
     authority: Arc<auth::Authority>,
     resource_policy_json: String,
     function_namespace: String,
-    invocation_queue: parking_lot::Mutex<Vec<(String, Value)>>,
+    validated: parking_lot::Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait]
 impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
-    async fn dispatch_s3_event(
-        &self,
-        function_arn: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-        payload_json: String,
-        _trace: Option<s3::notification::S3DispatchTrace>,
-    ) -> std::result::Result<(), String> {
-        let verified = self.sign_and_verify(
-            function_arn,
-            "Event",
-            source_bucket_arn,
-            source_namespace,
-            payload_json.as_bytes(),
-        )?;
-        self.authorize_service(&verified, function_arn)?;
-        let parsed: Value = serde_json::from_str(&payload_json).map_err(|e| e.to_string())?;
-        self.invocation_queue
-            .lock()
-            .push((function_arn.to_owned(), parsed));
-        Ok(())
-    }
-
     async fn validate_s3_trigger(
         &self,
         function_arn: &str,
@@ -718,7 +630,13 @@ impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
             source_namespace,
             b"{}",
         )?;
-        self.authorize_service(&verified, function_arn)
+        self.authorize_service(&verified, function_arn)?;
+        self.validated.lock().push((
+            function_arn.to_owned(),
+            source_bucket_arn.to_owned(),
+            source_namespace.to_owned(),
+        ));
+        Ok(())
     }
 }
 
@@ -825,7 +743,7 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
         authority: Arc::clone(&authority),
         resource_policy_json: policy_json,
         function_namespace: "team-a".to_owned(),
-        invocation_queue: parking_lot::Mutex::new(Vec::new()),
+        validated: parking_lot::Mutex::new(Vec::new()),
     });
 
     use contracts::containers::Directory as _;
@@ -902,31 +820,17 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
             .await,
         400
     );
-    // 3. Permitted same-namespace bucket -> 200 OK.
+    // 3. Permitted same-namespace bucket -> 200 OK and records signed DryRun validation.
     assert_eq!(
         srv.st("PUT", "/allowed-bucket?notification", &xml, &[])
             .await,
         200
     );
-
-    // 4. Matching object write signs, verifies, authorizes, and reaches the Function queue.
-    assert_eq!(
-        srv.st("PUT", "/allowed-bucket/in/photo.jpg", b"img", &[])
-            .await,
-        200
-    );
-    let queued = dispatcher.invocation_queue.lock().clone();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].0, internal_pair(fn_arn, "allowed-bucket").0);
-    let rec = &queued[0].1["Records"][0];
-    assert_eq!(rec["eventVersion"], "2.1");
-    assert_eq!(rec["eventName"], "ObjectCreated:Put");
-    assert_eq!(rec["s3"]["bucket"]["name"], "allowed-bucket");
-    assert_eq!(
-        rec["s3"]["bucket"]["ownerIdentity"]["principalId"],
-        "team-a"
-    );
-    assert_eq!(rec["s3"]["object"]["key"], "in%2Fphoto.jpg");
+    let validated = dispatcher.validated.lock().clone();
+    assert_eq!(validated.len(), 1);
+    assert_eq!(validated[0].0, internal_pair(fn_arn, "allowed-bucket").0);
+    assert_eq!(validated[0].1, "arn:gamja:s3:::allowed-bucket");
+    assert_eq!(validated[0].2, "team-a");
 
     srv.stop().await;
 }

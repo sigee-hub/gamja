@@ -64,7 +64,23 @@ impl<'a> S3AuthContext<'a> {
     }
 }
 
-pub type RequestPolicy = Box<dyn Fn(&S3AuthContext<'_>) -> model::Result<bool> + Send + Sync>;
+/// Authorization result for a signed S3 request. The owner comes from the authorization snapshot.
+pub struct RequestAuthorization {
+    pub allowed: bool,
+    pub owner: contracts::s3_events::S3EventOwner,
+}
+
+impl From<bool> for RequestAuthorization {
+    fn from(allowed: bool) -> Self {
+        Self {
+            allowed,
+            owner: contracts::s3_events::S3EventOwner::Unverified,
+        }
+    }
+}
+
+pub type RequestPolicy =
+    Box<dyn Fn(&S3AuthContext<'_>) -> model::Result<RequestAuthorization> + Send + Sync>;
 
 pub struct RequestCredential {
     pub credential: SigningCredential,
@@ -112,6 +128,16 @@ pub trait CredentialProvider: Send + Sync {
     ) -> model::Result<bool> {
         self.authorize(access_key, session_token, ctx.action, ctx.resource)
             .await
+    }
+    async fn authorize_context_with_owner(
+        &self,
+        access_key: &str,
+        session_token: Option<&str>,
+        ctx: &S3AuthContext<'_>,
+    ) -> model::Result<RequestAuthorization> {
+        self.authorize_context(access_key, session_token, ctx)
+            .await
+            .map(RequestAuthorization::from)
     }
     async fn resolve_principal(
         &self,

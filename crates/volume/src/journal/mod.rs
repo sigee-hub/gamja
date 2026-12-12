@@ -4,6 +4,7 @@ pub mod approval;
 mod batch;
 mod embedded;
 mod format;
+mod override_slot;
 mod proof;
 mod recovery;
 mod segments;
@@ -114,6 +115,7 @@ pub struct Shard {
     io: ShardIo,
     sync: ShardSync,
     barriers: ShardBarriers,
+    override_mask: AtomicU64,
     store: Arc<Store>,
 }
 

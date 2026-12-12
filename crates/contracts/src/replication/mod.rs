@@ -15,6 +15,7 @@ pub mod codec;
 mod erasure;
 mod quorum;
 mod reconcile;
+mod supersede;
 
 pub use erasure::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme};
 pub use quorum::{
@@ -25,6 +26,11 @@ pub use quorum::{
 pub use reconcile::{
     AutoSealStats, BrakeReason, OrphanShardGcStats, PeerStatus, ReconcilePolicy, ReconcileReport,
     ReplicaRole, ReplicationStatus, StripeHealth,
+};
+pub use supersede::{
+    MAX_SUPERSEDE_BATCH, MAX_SUPERSEDE_BATCH_BYTES, MAX_SUPERSEDE_DESCRIPTOR_BYTES,
+    StampDescriptorFormatReply, StampDescriptorFormatRequest, SupersedeDescriptor,
+    SupersedeDescriptorsReply, SupersedeDescriptorsRequest, SupersedeOutcome, SupersedeStaleReason,
 };
 
 pub use crate::shared_ids::ReplicaGroupId;

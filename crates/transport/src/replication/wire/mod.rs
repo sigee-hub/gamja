@@ -2,9 +2,14 @@
 
 mod batch;
 mod stream;
+mod supersede;
 
 pub(crate) use batch::{BatchRequestReader, read_batch_body};
 pub(crate) use stream::read_fetch_log_reply_stream;
+pub(crate) use supersede::{
+    decode_stamp_reply, decode_stamp_request, decode_supersede_reply, decode_supersede_request,
+    encode_stamp_reply, encode_stamp_request, encode_supersede_reply, encode_supersede_request,
+};
 
 use crate::wire::{Decoder, Encoder, REQUEST_MAGIC, VERSION};
 use contracts::controller::{VoteReply, VoteRequest};
@@ -23,11 +28,15 @@ pub(crate) const PATH_QUORUM_REPLICATE: &str = "/v1/repl/quorum/replicate";
 pub(crate) const PATH_QUORUM_FENCE: &str = "/v1/repl/quorum/fence";
 pub(crate) const PATH_QUORUM_FETCH: &str = "/v1/repl/quorum/fetch";
 pub(crate) const PATH_QUORUM_VOTE: &str = "/v1/repl/quorum/vote";
+pub(crate) const PATH_QUORUM_SUPERSEDE: &str = "/v1/repl/quorum/supersede";
+pub(crate) const PATH_QUORUM_STAMP: &str = "/v1/repl/quorum/stamp";
 
 pub(crate) const CMD_REPLICATE_BATCH: u8 = 40;
 pub(crate) const CMD_READ_FENCE: u8 = 41;
 pub(crate) const CMD_FETCH_LOG: u8 = 42;
 pub(crate) const CMD_REQUEST_VOTE: u8 = 48;
+pub(crate) const CMD_SUPERSEDE_DESCRIPTORS: u8 = 49;
+pub(crate) const CMD_STAMP_DESCRIPTOR_FORMAT: u8 = 50;
 
 pub(crate) const REQUEST_HEADER_BYTES: usize = 11;
 pub(crate) const BATCH_BODY_HEADER_BYTES: usize = 74;

@@ -14,7 +14,8 @@ pub(crate) mod test_support;
 
 pub use authentication::authenticate_in_process;
 pub use authentication::provider::{
-    CredentialProvider, RequestCredential, S3AuthContext, S3LazyTagLoader, SigningCredential,
+    CredentialProvider, RequestAuthorization, RequestCredential, S3AuthContext, S3LazyTagLoader,
+    SigningCredential,
 };
 pub use auto_index::{AUTO_INDEX_QUERY_KEY, BucketAutoIndexPort};
 pub use kms::{GeneratedDataKey, SseKmsPort};

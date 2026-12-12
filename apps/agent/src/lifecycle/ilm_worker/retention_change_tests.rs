@@ -93,7 +93,7 @@ impl Replica {
         assert!(
             self.owner
                 .runtime()
-                .replace_quorum(Arc::clone(&coordinator))
+                .replace_quorum(Arc::clone(&coordinator))?
                 .is_none()
         );
         assert!(!self.owner.runtime().is_follower());

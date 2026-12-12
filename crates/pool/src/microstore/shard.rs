@@ -259,6 +259,29 @@ impl MicroStoreShard {
         self.owner.runtime().durable_dataset_bytes_all()
     }
 
+    /// Attach the node's S3 event subscriber lookup to this shard's user `MetadataStore`.
+    pub fn attach_s3_event_subscribers(
+        &self,
+        lookup: Arc<dyn contracts::s3_events::S3EventSubscriberLookup>,
+    ) {
+        self.owner
+            .runtime()
+            .bound
+            .pool
+            .metadata
+            .attach_s3_event_subscribers(lookup);
+    }
+
+    /// Return this shard's monotonic S3 object-event outbox sequencer.
+    pub fn s3_event_sequencer(&self) -> Arc<contracts::s3_events::S3EventSequencer> {
+        self.owner
+            .runtime()
+            .bound
+            .pool
+            .metadata
+            .s3_event_sequencer()
+    }
+
     /// Construct the shard-scoped replication metadata state handle.
     pub fn repl_state(&self) -> replication::ReplState {
         replication::ReplState::with_durability(

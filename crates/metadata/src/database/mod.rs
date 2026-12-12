@@ -25,6 +25,7 @@ pub struct MetadataStore {
     pub(crate) outbox_len: Arc<AtomicU64>,
     pub(crate) op_batches: Arc<ShardedCache<u64, OpBatch>>,
     pub(crate) track_dataset_bytes: bool,
+    pub(crate) s3_events: Arc<crate::s3_events::S3EventOutboxState>,
 }
 
 fn collect_prefix_keys(
@@ -91,6 +92,9 @@ impl MetadataStore {
         transaction.open_table(crate::outbox::OUTBOX)?;
         transaction.open_table(crate::namespace::publication::PUBLICATIONS)?;
         transaction.commit()?;
+        let s3_events = Arc::new(crate::s3_events::S3EventOutboxState::recover_from_store(
+            &database.raw_store(),
+        )?);
         Ok(Self {
             database,
             allocator: None,
@@ -100,10 +104,14 @@ impl MetadataStore {
                 OP_BATCH_SHARDS,
             )),
             track_dataset_bytes: false,
+            s3_events,
         })
     }
 
     pub fn open_database(database: Database) -> Result<Self> {
+        let s3_events = Arc::new(crate::s3_events::S3EventOutboxState::recover_from_store(
+            &database.raw_store(),
+        )?);
         let store = Self {
             database,
             allocator: None,
@@ -113,6 +121,7 @@ impl MetadataStore {
                 OP_BATCH_SHARDS,
             )),
             track_dataset_bytes: false,
+            s3_events,
         };
         if store.schema_version()? != SCHEMA_VERSION {
             return Err(Error::corruption("unsupported metadata schema"));

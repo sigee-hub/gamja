@@ -282,6 +282,21 @@ impl Connection {
         {
             headers.insert(contracts::headers::PRINCIPAL, val);
         }
+        if let Some(kind) = contracts::s3_events::publication_kind() {
+            headers.insert(
+                contracts::headers::S3_PUBLICATION_KIND,
+                HeaderValue::from_static(kind.wire_name()),
+            );
+        }
+        if let contracts::s3_events::S3EventOwner::Verified {
+            namespace,
+            bucket_generation,
+        } = contracts::s3_events::publication_owner()
+        {
+            let owner = HeaderValue::from_str(&format!("{namespace}:{bucket_generation}"))
+                .map_err(|_| Error::InvalidArgument("invalid S3 publication owner".into()))?;
+            headers.insert(contracts::headers::S3_PUBLICATION_OWNER, owner);
+        }
         Ok(headers)
     }
 

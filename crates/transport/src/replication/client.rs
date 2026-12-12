@@ -5,7 +5,8 @@ use crate::client::{ClientConfig, Connection};
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId,
-    ReplicateReply, ReplicatedBatch,
+    ReplicateReply, ReplicatedBatch, StampDescriptorFormatReply, StampDescriptorFormatRequest,
+    SupersedeDescriptorsReply, SupersedeDescriptorsRequest,
 };
 use model::{Error, Result};
 
@@ -108,6 +109,30 @@ impl QuorumReplica for ReplicationClient {
         repl_wire::read_fetch_log_reply_stream(
             response.into_reader(),
             repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        )
+    }
+
+    fn supersede_descriptors(
+        &self,
+        request: &SupersedeDescriptorsRequest,
+    ) -> Result<SupersedeDescriptorsReply> {
+        let encoder = repl_wire::encode_supersede_request(request)?;
+        self.connection.message(
+            repl_wire::PATH_QUORUM_SUPERSEDE,
+            encoder,
+            repl_wire::decode_supersede_reply,
+        )
+    }
+
+    fn stamp_descriptor_format(
+        &self,
+        request: StampDescriptorFormatRequest,
+    ) -> Result<StampDescriptorFormatReply> {
+        let encoder = repl_wire::encode_stamp_request(request)?;
+        self.connection.message(
+            repl_wire::PATH_QUORUM_STAMP,
+            encoder,
+            repl_wire::decode_stamp_reply,
         )
     }
 }

@@ -1,15 +1,6 @@
 //! Live stateless `gamja-gw-s3` runtime: remote `AgentPool` wiring, `:9000` S3 HTTP, `:9090` probes.
 
-#[cfg(test)]
-use crate::outbox::S3OutboxStatsSnapshot;
-use crate::{
-    config::S3GatewayConfig,
-    outbox::{
-        AutoRagRpcOutboxSink, CompositeOutboxSink, ControllerOutboxSink, DEFAULT_OUTBOX_CAPACITY,
-        OutboxObjectService, OutboxSink, S3OutboxEmitter,
-    },
-    shield_auth::GatewayCredentialProvider,
-};
+use crate::{config::S3GatewayConfig, shield_auth::GatewayCredentialProvider};
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
@@ -29,7 +20,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{AsyncLiveEventPublisher, BootstrapHandle, MetricsServerHandle};
+use transport::{BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
@@ -45,8 +36,6 @@ pub struct S3GatewayNode {
     authority: Arc<auth::Authority>,
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
-    outbox: Arc<S3OutboxEmitter>,
-    live_events_publisher: Option<Arc<AsyncLiveEventPublisher>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
 }
@@ -122,48 +111,24 @@ struct S3ObjectPipeline {
     s3_parts: Arc<dyn ObjectService>,
     tables: PlatformTableClient,
     catalog: Arc<dyn contracts::containers::Directory>,
-    outbox: Arc<S3OutboxEmitter>,
     quarantine: Arc<contracts::QuarantineSet>,
 }
 
-fn build_object_pipeline(
-    pool: &transport::AgentPool,
-    controller: Option<transport::ControllerClient>,
-) -> Result<S3ObjectPipeline> {
+fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline> {
     let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let s3_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
     let tables = pool.platform_tables();
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
-
-    let mut sinks: Vec<Arc<dyn OutboxSink>> =
-        vec![Arc::new(AutoRagRpcOutboxSink::new(pool.autorag_client()?))];
-    if let Some(ctrl) = controller {
-        sinks.push(Arc::new(ControllerOutboxSink::new(ctrl)));
-    }
-    let outbox_sink: Arc<dyn OutboxSink> = if sinks.len() == 1 {
-        sinks.swap_remove(0)
-    } else {
-        Arc::new(CompositeOutboxSink::new(sinks))
-    };
-    let outbox = S3OutboxEmitter::start(
-        DEFAULT_OUTBOX_CAPACITY,
-        &std::collections::BTreeMap::new(),
-        Some(catalog.clone()),
-        outbox_sink,
-    );
     let quarantine = Arc::new(contracts::QuarantineSet::new());
-    let outbox_objects: Arc<dyn ObjectService> =
-        Arc::new(OutboxObjectService::new(raw_objects, Arc::clone(&outbox)));
     let objects: Arc<dyn ObjectService> =
-        Arc::new(crate::branch::BranchingObjectService::new(outbox_objects));
+        Arc::new(crate::branch::BranchingObjectService::new(raw_objects));
 
     Ok(S3ObjectPipeline {
         objects,
         s3_parts,
         tables,
         catalog,
-        outbox,
         quarantine,
     })
 }
@@ -255,7 +220,7 @@ impl S3GatewayNode {
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let pipeline = build_object_pipeline(&pool, bootstrap_handle.controller().cloned())?;
+        let pipeline = build_object_pipeline(&pool)?;
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
@@ -280,21 +245,14 @@ impl S3GatewayNode {
         s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
             client: pool.autorag_client()?,
         }));
-        let live_events_publisher = if let Some(ref endpoint) = config.function_endpoint {
-            let live_events_publisher = pool
-                .live_events_client()?
-                .into_async_publisher(tokio::runtime::Handle::current());
+        if let Some(ref endpoint) = config.function_endpoint {
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
                 authority.clone(),
                 cluster_tls.clone(),
-                live_events_publisher.clone(),
             )?;
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
-            Some(live_events_publisher)
-        } else {
-            None
-        };
+        }
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
@@ -332,8 +290,6 @@ impl S3GatewayNode {
             authority,
             #[cfg(test)]
             quarantine: pipeline.quarantine,
-            outbox: pipeline.outbox,
-            live_events_publisher,
             metrics,
             bootstrap: Some(bootstrap_handle),
         })
@@ -350,11 +306,6 @@ impl S3GatewayNode {
     #[cfg(test)]
     pub(crate) fn authority(&self) -> &Arc<auth::Authority> {
         &self.authority
-    }
-
-    #[cfg(test)]
-    pub(crate) fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
-        self.outbox.stats()
     }
 
     #[cfg(test)]
@@ -397,8 +348,6 @@ impl S3GatewayNode {
     pub async fn shutdown(mut self) -> Result<()> {
         let gw = self.gateway.take();
         let auth = self.authority;
-        let outbox = self.outbox;
-        let live_events_publisher = self.live_events_publisher;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -417,10 +366,6 @@ impl S3GatewayNode {
                     drop(gw);
                 }
                 capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
-                if let Some(publisher) = live_events_publisher {
-                    publisher.shutdown();
-                }
-                outbox.shutdown(remaining_drain(deadline)).await;
                 err.map_or(Ok(()), Err)
             },
         )

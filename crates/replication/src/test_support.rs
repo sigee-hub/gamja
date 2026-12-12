@@ -176,6 +176,30 @@ impl QuorumReplica for FaultyQuorumPeer {
         }
         self.inner_arc()?.fetch_log(request)
     }
+
+    fn supersede_descriptors(
+        &self,
+        request: &contracts::replication::SupersedeDescriptorsRequest,
+    ) -> Result<contracts::replication::SupersedeDescriptorsReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(
+                contracts::replication::SupersedeDescriptorsReply::StaleTerm { current_term },
+            );
+        }
+        self.inner_arc()?.supersede_descriptors(request)
+    }
+
+    fn stamp_descriptor_format(
+        &self,
+        request: contracts::replication::StampDescriptorFormatRequest,
+    ) -> Result<contracts::replication::StampDescriptorFormatReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(
+                contracts::replication::StampDescriptorFormatReply::StaleTerm { current_term },
+            );
+        }
+        self.inner_arc()?.stamp_descriptor_format(request)
+    }
 }
 
 pub(crate) fn dummy_batch(

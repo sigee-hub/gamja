@@ -4,9 +4,24 @@ use super::{
     QuorumCoordinator,
     state::{BatchGuard, PeerCommand, VoteOutcome, VoteState},
 };
-use contracts::replication::{AuthorityTerm, ReadFenceRequest, ReplicatedBatch, ReplicatedEntry};
+use contracts::replication::{
+    AuthorityTerm, ReadFenceRequest, ReplicatedBatch, ReplicatedEntry,
+    StampDescriptorFormatRequest, SupersedeDescriptor, SupersedeDescriptorsRequest,
+};
 use model::{Error, Result};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// Result of replicating the v2 descriptor format stamp across the quorum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampQuorumOutcome {
+    /// Majority quorum durably recorded the v2 format stamp.
+    Reached,
+    /// Quorum could not be reached because at least one reachable peer still holds v1 slots.
+    PeersHaveV1Slots,
+}
 
 impl QuorumCoordinator {
     /// Pre-write authority check invoked BEFORE local disk durability in `Runtime::dispatch_batch`.
@@ -134,6 +149,89 @@ impl QuorumCoordinator {
         request.validate()?;
         let votes = self.fan_out_votes(|votes| PeerCommand::ReadFence { request, votes });
         self.settle_read_fence_votes(&votes)
+    }
+
+    /// Replicate a batch of replace-at-slot `SupersedeDescriptor` commands to a quorum without
+    /// consuming any free journal ring slots.
+    pub fn replicate_supersede_descriptors(
+        &self,
+        commands: Vec<SupersedeDescriptor>,
+    ) -> Result<()> {
+        let (_term, _in_flight) = self.begin_batch_guard()?;
+        let request = SupersedeDescriptorsRequest {
+            group: self.shared.identity.group,
+            term: self.shared.identity.term,
+            leader: self.shared.identity.replica,
+            commands,
+        };
+        request.validate()?;
+        if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
+            return Ok(());
+        }
+        let shared_req = Arc::new(request);
+        let votes = self.fan_out_votes(|votes| PeerCommand::SupersedeDescriptors {
+            request: Arc::clone(&shared_req),
+            votes,
+        });
+        self.settle_votes(&votes, QuorumRound::Replicate)
+    }
+
+    /// Replicate the separate v2 descriptor format stamp write across the quorum.
+    pub fn replicate_stamp_descriptor_format(&self, shard_id: u32) -> Result<StampQuorumOutcome> {
+        let (_term, _in_flight) = self.begin_batch_guard()?;
+        let request = StampDescriptorFormatRequest {
+            group: self.shared.identity.group,
+            term: self.shared.identity.term,
+            leader: self.shared.identity.replica,
+            shard_id,
+            through_order: self.committed_order(),
+        };
+        request.validate()?;
+        if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
+            return Ok(StampQuorumOutcome::Reached);
+        }
+        let peer_v1_remaining = Arc::new(AtomicBool::new(false));
+        let votes = self.fan_out_votes(|votes| PeerCommand::StampDescriptorFormat {
+            request,
+            votes,
+            peer_v1_remaining: Arc::clone(&peer_v1_remaining),
+        });
+        let outcome = votes.wait(
+            self.shared.identity.quorum,
+            self.shared.identity.rpc_timeout,
+        );
+        match outcome {
+            VoteOutcome::QuorumReached => Ok(StampQuorumOutcome::Reached),
+            VoteOutcome::StaleTerm(higher) => {
+                self.shared.handle_stale_term(higher);
+                Err(Error::Conflict(
+                    format!(
+                        "Tier 1 primary (term {}) deposed by higher term {higher}",
+                        self.shared.identity.term
+                    )
+                    .into(),
+                ))
+            }
+            VoteOutcome::Poisoned => {
+                self.shared.fence_poisoned();
+                Err(Error::OutcomeUnknown(
+                    "Tier 1 quorum vote lock poisoned".into(),
+                ))
+            }
+            VoteOutcome::QuorumLost | VoteOutcome::TimedOut
+                if peer_v1_remaining.load(Ordering::Acquire) =>
+            {
+                Ok(StampQuorumOutcome::PeersHaveV1Slots)
+            }
+            VoteOutcome::QuorumLost | VoteOutcome::TimedOut => Err(Error::OutcomeUnknown(
+                format!(
+                    "Tier 1 quorum unreachable for descriptor format stamp (need {} of {})",
+                    self.shared.identity.quorum,
+                    1 + self.shared.peers.len()
+                )
+                .into(),
+            )),
+        }
     }
 
     fn validate_batch_identity(&self, batch: &ReplicatedBatch) -> Result<()> {

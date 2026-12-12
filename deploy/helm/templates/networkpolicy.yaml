@@ -168,6 +168,27 @@ spec:
       {{- end }}
 {{- end }}
 {{- if .Values.function.enabled }}
+{{- if .Values.s3.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-gw-function-from-agent
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-function") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-function") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list . "agent") | nindent 14 }}
+      ports:
+        - {port: {{ int .Values.function.port }}, protocol: TCP}
+{{- end }}
 {{- $functionGateways := list }}
 {{- if .Values.function.internalGatewayAccess.enabled }}
 {{- range $gw := list (dict "name" "gw-s3" "values" .Values.s3) (dict "name" "gw-sqs" "values" .Values.sqs) (dict "name" "gw-table" "values" .Values.table) }}

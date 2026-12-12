@@ -1,8 +1,14 @@
 //! Dual-lane order-preserving merge stream, checkpoint cursor coding, and `GJA2` header helpers.
 
-use super::{Decision, Payload, REPLICATED_HEADER, REPLICATED_MAGIC};
+use super::{
+    Decision, Payload, REPLICATED_HEADER, REPLICATED_MAGIC,
+    supersede::verify_same_decision_envelope,
+};
 use crate::journal::{Record, Shard, format::Cursor};
 use crate::{Error, Result};
+use std::{borrow::Cow, sync::Arc};
+
+type ReplayHead = (Record, Option<Arc<[u8]>>);
 
 pub(super) struct Replay<'a> {
     shard: &'a Shard,
@@ -51,19 +57,27 @@ impl<'a> Replay<'a> {
         })
     }
 
-    fn read(&mut self) -> Result<Option<Record>> {
+    fn read(&mut self) -> Result<Option<ReplayHead>> {
         if self.cursor.sequence == self.end {
             return Ok(None);
         }
-        let mut record = self
-            .shard
-            .record(self.cursor.sequence + 1, self.checkpoint)?
-            .ok_or_else(|| {
-                Error::Corruption("Store approval proof missing from recovered lane".into())
-            })?;
+        let seq = self.cursor.sequence + 1;
+        let mut record = self.shard.record(seq, self.checkpoint)?.ok_or_else(|| {
+            Error::Corruption("Store approval proof missing from recovered lane".into())
+        })?;
+        // Advance the physical segment cursor using the original on-disk extent.
         self.cursor = self.shard.advance(self.cursor, record.extent())?;
         record.cut = self.cursor;
-        Ok(Some(record))
+        let override_payload = if let Some(ov) = self.shard.read_slot_override(seq)? {
+            verify_same_decision_envelope(&record, &ov.mutation)?;
+            record.mutation = Cow::Owned(ov.mutation);
+            record.bytes = ov.payload.len() as u64;
+            record.payload_hash = *blake3::hash(&ov.payload).as_bytes();
+            Some(Arc::from(ov.payload))
+        } else {
+            None
+        };
+        Ok(Some((record, override_payload)))
     }
 }
 
@@ -91,7 +105,7 @@ pub(super) fn merge_from(
         let Some(lane) = next_lane(&heads)? else {
             break;
         };
-        let Some(record) = heads[lane].take() else {
+        let Some((record, override_payload)) = heads[lane].take() else {
             return Err(Error::Corruption("missing selected approval record".into()));
         };
         let decision = Decision::decode(&record)?;
@@ -110,6 +124,7 @@ pub(super) fn merge_from(
             shard: streams[lane].shard,
             extent: record.extent(),
             sequence: record.sequence(),
+            override_payload,
         };
         if !apply(payload, &record, decision)? {
             break;
@@ -196,9 +211,9 @@ pub(super) fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64
     }
 }
 
-fn next_lane(heads: &[Option<Record>; 2]) -> Result<Option<usize>> {
+fn next_lane(heads: &[Option<ReplayHead>; 2]) -> Result<Option<usize>> {
     match heads {
-        [Some(left), Some(right)] => {
+        [Some((left, _)), Some((right, _))] => {
             let left = Decision::decode(left)?.order;
             let right = Decision::decode(right)?.order;
             if left == right {

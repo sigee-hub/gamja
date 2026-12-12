@@ -1,4 +1,4 @@
-use super::{UpsertPrecondition, catalog_port::AutoRagCatalogPort};
+use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
@@ -31,38 +31,6 @@ use std::{
 use table::auto_rag::AutoRagTableTarget;
 use transport::AutoRagRpcHandler;
 
-struct PolicyKeyFilter {
-    prefix_filter: String,
-    include_prefixes: Vec<String>,
-    include_suffixes: Vec<String>,
-}
-
-impl PolicyKeyFilter {
-    #[inline]
-    fn matches(&self, object_key: &str) -> bool {
-        if !object_key.starts_with(&self.prefix_filter) {
-            return false;
-        }
-        if !self.include_prefixes.is_empty()
-            && !self
-                .include_prefixes
-                .iter()
-                .any(|p| object_key.starts_with(p))
-        {
-            return false;
-        }
-        if !self.include_suffixes.is_empty()
-            && !self
-                .include_suffixes
-                .iter()
-                .any(|s| object_key.ends_with(s))
-        {
-            return false;
-        }
-        true
-    }
-}
-
 struct PolicyMatcherSnapshot {
     authority_ptr: usize,
     policy_epoch: u64,
@@ -78,11 +46,7 @@ impl PolicyMatcherSnapshot {
                 by_bucket
                     .entry(p.source_bucket.clone())
                     .or_default()
-                    .push(PolicyKeyFilter {
-                        prefix_filter: p.prefix_filter.clone(),
-                        include_prefixes: p.include_prefixes.clone(),
-                        include_suffixes: p.include_suffixes.clone(),
-                    });
+                    .push(PolicyKeyFilter::from_policy(p));
             }
         }
         Self {
@@ -220,6 +184,7 @@ pub struct AgentAutoRagRpc {
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
+    on_policy_change: ArcSwapOption<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     after_policy_read: parking_lot::Mutex<Option<AfterPolicyRead>>,
 }
@@ -236,6 +201,7 @@ impl AgentAutoRagRpc {
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
+            on_policy_change: ArcSwapOption::empty(),
             #[cfg(test)]
             after_policy_read: parking_lot::Mutex::new(None),
         }
@@ -244,6 +210,11 @@ impl AgentAutoRagRpc {
     #[cfg(test)]
     pub(super) fn set_after_policy_read_hook(&self, hook: AfterPolicyRead) {
         *self.after_policy_read.lock() = Some(hook);
+    }
+
+    /// Attach a callback fired whenever an Auto-RAG policy is upserted or deleted.
+    pub fn attach_policy_change_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.on_policy_change.store(Some(Arc::new(hook)));
     }
 
     /// Number of times the in-memory bucket-prefix matcher was refreshed from the authority shard.
@@ -305,12 +276,32 @@ impl AgentAutoRagRpc {
         self.refresh_matcher(authority)
     }
 
-    fn handle_event(&self, event: CloudEvent) -> Result<()> {
+    fn notify_policy_change(&self) {
+        if let Some(hook) = self.on_policy_change.load_full() {
+            hook();
+        }
+    }
+
+    /// Return a snapshot of enabled Auto-RAG key filters grouped by `source_bucket`.
+    pub fn enabled_policy_filters(&self) -> Result<HashMap<String, Vec<PolicyKeyFilter>>> {
+        let authority = self.authority_engine()?;
+        let matcher = self.load_or_refresh_matcher(&authority)?;
+        Ok(matcher.by_bucket.clone())
+    }
+
+    /// Process a durable outbox event using the Auto-RAG authority's normal processing path.
+    pub fn process_outbox_event(&self, event: CloudEvent) -> Result<()> {
+        self.authority_engine()?
+            .auto_rag()
+            .process_outbox_event(event)
+    }
+
+    fn enqueue_event(&self, event: CloudEvent) -> Result<bool> {
         let authority = self.authority_engine()?;
         let matcher = self.load_or_refresh_matcher(&authority)?;
         if matcher.by_bucket.is_empty() {
             self.short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(true);
         }
         let Some((bucket, object_key)) = extract_event_bucket_key(&event) else {
             return Err(Error::InvalidArgument(
@@ -319,11 +310,18 @@ impl AgentAutoRagRpc {
         };
         if !matcher.matches(bucket, object_key) {
             self.short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(true);
         }
         if authority.auto_rag().enqueue_cloud_event(event, None)? {
             self.table_router.wake_auto_rag();
+            Ok(true)
+        } else {
+            Ok(false)
         }
+    }
+
+    fn handle_event(&self, event: CloudEvent) -> Result<()> {
+        let _ = self.enqueue_event(event)?;
         Ok(())
     }
 }
@@ -467,6 +465,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 authority.auto_rag().upsert_policy(&policy, precondition)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
@@ -485,6 +484,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     .auto_rag()
                     .upsert_policy(&policy, UpsertPrecondition::Any)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
@@ -495,6 +495,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 authority.auto_rag().delete_policy(&policy_id)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnqueueEvent {

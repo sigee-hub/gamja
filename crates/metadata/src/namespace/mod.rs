@@ -225,20 +225,38 @@ impl NamespacePort for MetadataStore {
                         let delta =
                             contracts::ops::signed_usage_delta(0, object.receipt.logical_bytes);
                         self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+                        let _s3_event_guard = self.stage_s3_removed_event_in(
+                            &tx,
+                            dataset,
+                            key,
+                            contracts::s3_events::ObjectRemovedKind::Delete,
+                        )?;
                         if tx.commit_checked()? {
                             return Ok(());
                         }
                         continue;
                     }
                 }
+                let existed = current.is_some();
                 let removed = current.as_ref().map_or(0, |o| o.receipt.logical_bytes);
                 objects.remove(encoded.as_slice())?;
-                removed
+                (existed, removed)
             };
+            let (existed, removed_bytes) = removed_bytes;
             if removed_bytes > 0 {
                 let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
                 self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
             }
+            let _s3_event_guard = if existed {
+                self.stage_s3_removed_event_in(
+                    &tx,
+                    dataset,
+                    key,
+                    contracts::s3_events::ObjectRemovedKind::Delete,
+                )?
+            } else {
+                None
+            };
             if tx.commit_checked()? {
                 return Ok(());
             }

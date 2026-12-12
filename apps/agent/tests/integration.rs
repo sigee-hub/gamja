@@ -26,6 +26,8 @@ mod quota_enforcement;
 mod rdb_rpc;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
+#[path = "integration/s3_event_outbox.rs"]
+mod s3_event_outbox;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
 #[path = "integration/shield_sync.rs"]
@@ -95,8 +97,12 @@ pub(crate) struct TestAgentPki {
     ctrl_key: Vec<u8>,
     console_cert: Vec<u8>,
     console_key: Vec<u8>,
+    s3_cert: Vec<u8>,
+    s3_key: Vec<u8>,
     nfs_cert: Vec<u8>,
     nfs_key: Vec<u8>,
+    edge_cert: Vec<u8>,
+    edge_key: Vec<u8>,
     csi_cert: Vec<u8>,
     csi_key: Vec<u8>,
 }
@@ -140,6 +146,17 @@ impl TestAgentPki {
             &self.ca_pem,
             &self.console_cert,
             &self.console_key,
+        )?
+        .with_scope(scope)
+    }
+
+    pub(crate) fn s3_objects(&self, addr: SocketAddr, scope: &str) -> Result<ObjectClient> {
+        ObjectClient::with_tls(
+            ClientConfig::mtls(addr),
+            1,
+            &self.ca_pem,
+            &self.s3_cert,
+            &self.s3_key,
         )?
         .with_scope(scope)
     }
@@ -202,7 +219,9 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
         let (console_cert, console_key) =
             sign_leaf(&ca, now, 4, PeerRole::Console, "console-1").unwrap();
         let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
+        let (s3_cert, s3_key) = sign_leaf(&ca, now, 6, PeerRole::GatewayS3, "gw-s3-1").unwrap();
         let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
+        let (edge_cert, edge_key) = sign_leaf(&ca, now, 8, PeerRole::Edge, "edge-1").unwrap();
         let tls_dir = dir.path().join("pki");
         write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
         TestAgentPki {
@@ -213,8 +232,12 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
             ctrl_key,
             console_cert,
             console_key,
+            s3_cert,
+            s3_key,
             nfs_cert,
             nfs_key,
+            edge_cert,
+            edge_key,
             csi_cert,
             csi_key,
         }

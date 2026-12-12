@@ -7,6 +7,7 @@ use super::{
         MicroStoreBlockRouter, MicroStoreBlockStripeAdmin, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
+    s3_events::S3EventDispatcherRuntime,
     shield::AgentShieldRuntime,
     slab::SlabPlane,
     telemetry::AgentTelemetryEngine,
@@ -60,6 +61,7 @@ pub(super) struct DataPlaneHandles {
     pub(super) ilm: Arc<AgentIlmRuntime>,
     pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
+    pub(super) s3_event_dispatcher: Option<Arc<S3EventDispatcherRuntime>>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
     pub(super) peer_pool: Arc<DirectPeerPool>,
     pub(super) slab_plane: Arc<SlabPlane>,
@@ -150,6 +152,11 @@ impl AgentNode {
 
     pub fn agent_admin(&self) -> Arc<AgentAdminService> {
         self.runtime.admin.clone()
+    }
+
+    /// Return the per-shard durable S3 object-event outbox dispatcher runtime, while running.
+    pub fn s3_event_dispatcher(&self) -> Option<Arc<S3EventDispatcherRuntime>> {
+        self.data.s3_event_dispatcher.clone()
     }
 
     pub fn read_snapshot(&self) -> Option<Arc<dyn pool::ReadSnapshotPort>> {
@@ -378,7 +385,12 @@ impl AgentNode {
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
     pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
-        let ids = self.data.microstore.add_disk(disk)?;
+        let ids = self.data.microstore.add_disk_prepared(disk, |indices| {
+            if let Some(dispatcher) = &self.data.s3_event_dispatcher {
+                dispatcher.spawn_shard_workers(&self.runtime.workers, indices)?;
+            }
+            Ok(())
+        })?;
         let shards = self.data.microstore.shards();
         for &id in &ids {
             if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
@@ -486,6 +498,7 @@ impl AgentNode {
         }
 
         drop(self.runtime.telemetry_engine.take());
+        drop(self.data.s3_event_dispatcher.take());
         if let Some(table_router) = self.data.table_router.take() {
             table_router.shutdown();
         }

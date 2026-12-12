@@ -32,6 +32,7 @@ struct State {
     schemas: BTreeMap<TableId, TableSchema>,
     names: BTreeMap<String, TableId>,
     rows: BTreeMap<TableId, BTreeMap<Vec<u8>, Item>>,
+    row_writes: BTreeMap<TableId, u64>,
     prepared_2pc: BTreeMap<(TableId, PartitionId, TransactId), PreparedEntry>,
     locked_keys: BTreeMap<(TableId, Vec<u8>), TransactId>,
     decided_2pc: BTreeMap<(TableId, PartitionId, TransactId), bool>,
@@ -46,6 +47,16 @@ pub struct MemTable {
 impl MemTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Count row writes, including a write followed by a delete of the same row.
+    pub fn row_write_count(&self, table_id: TableId) -> u64 {
+        self.state
+            .lock()
+            .row_writes
+            .get(&table_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
@@ -641,6 +652,7 @@ impl TablePort for MemTable {
         let old = rows.get(&enc_key).cloned();
         check_condition(req.condition.as_ref(), old.as_ref())?;
         rows.insert(enc_key, req.item.clone());
+        *st.row_writes.entry(req.table_id).or_default() += 1;
         Ok(PutItemResp {
             attributes: return_val_item(req.return_values, old.as_ref(), Some(&req.item)),
         })
@@ -674,6 +686,7 @@ impl TablePort for MemTable {
         check_condition(req.condition.as_ref(), old.as_ref())?;
         let next = apply_update_expr(&schema, &req.key, old.as_ref(), &req.update)?;
         rows.insert(enc_key, next.clone());
+        *st.row_writes.entry(req.table_id).or_default() += 1;
         Ok(UpdateItemResp {
             attributes: return_val_item(req.return_values, old.as_ref(), Some(&next)),
         })
@@ -692,6 +705,7 @@ impl TablePort for MemTable {
         let old = rows.get(&enc_key).cloned();
         check_condition(req.condition.as_ref(), old.as_ref())?;
         rows.remove(&enc_key);
+        *st.row_writes.entry(req.table_id).or_default() += 1;
         Ok(DeleteItemResp {
             attributes: return_val_item(req.return_values, old.as_ref(), None),
         })
@@ -757,6 +771,7 @@ impl TablePort for MemTable {
                             .remove(&enc);
                     }
                 }
+                *st.row_writes.entry(entry.table_id).or_default() += 1;
             }
         }
         Ok(BatchWriteResp {
@@ -795,6 +810,7 @@ impl TablePort for MemTable {
                         return Err(err);
                     }
                     rows.insert(enc, item.clone());
+                    *st.row_writes.entry(*table_id).or_default() += 1;
                 }
                 TransactWriteAction::Update {
                     table_id,
@@ -812,6 +828,7 @@ impl TablePort for MemTable {
                     }
                     let next = apply_update_expr(&schema, key, old.as_ref(), update)?;
                     rows.insert(enc, next);
+                    *st.row_writes.entry(*table_id).or_default() += 1;
                 }
                 TransactWriteAction::Delete {
                     table_id,
@@ -826,6 +843,7 @@ impl TablePort for MemTable {
                         return Err(err);
                     }
                     rows.remove(&enc);
+                    *st.row_writes.entry(*table_id).or_default() += 1;
                 }
             }
         }
@@ -917,9 +935,11 @@ impl TablePort for MemTable {
                 PreparedMutation::ConditionOnly => {}
                 PreparedMutation::Put(item) => {
                     rows.insert(entry.enc_key.clone(), item);
+                    *st.row_writes.entry(req.table_id).or_default() += 1;
                 }
                 PreparedMutation::Delete => {
                     rows.remove(&entry.enc_key);
+                    *st.row_writes.entry(req.table_id).or_default() += 1;
                 }
             }
             st.locked_keys.remove(&(req.table_id, entry.enc_key));

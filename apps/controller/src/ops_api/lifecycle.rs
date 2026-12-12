@@ -60,7 +60,7 @@ pub(super) async fn handle_events_routes(
                 Err(err) => error_response(err),
             }
         }
-        "/v1/ctrl/events/ingest" => {
+        contracts::events::OUTBOX_INGEST_PATH => {
             let consensus = consensus.clone();
             dispatch_with_roles(
                 req,

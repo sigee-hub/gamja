@@ -208,11 +208,14 @@ fn execute_targets(
     }
     let scope = capture_request_scope();
     let principal = capture_request_principal();
+    let owner = contracts::s3_events::publication_owner();
     global_fanout_pool()
         .map(targets, move |(idx, target)| {
             let outcome = with_request_scope_sync(scope.clone(), || {
                 with_request_principal_sync(principal.as_deref(), || {
-                    with_class(Class::S3, || delete_single_key(&state, dataset, target))
+                    contracts::s3_events::with_publication_owner(owner.clone(), || {
+                        with_class(Class::S3, || delete_single_key(&state, dataset, target))
+                    })
                 })
             });
             (idx, outcome)

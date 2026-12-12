@@ -63,6 +63,8 @@ pub mod request_id;
 #[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
 pub mod rpc_wire;
+#[cfg(feature = "object")]
+pub mod s3_events;
 pub mod secret;
 pub mod serde_defaults;
 #[cfg(feature = "object")]

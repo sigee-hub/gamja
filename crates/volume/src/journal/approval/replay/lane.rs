@@ -298,6 +298,7 @@ impl Lane<'_> {
                     shard,
                     extent: record.extent(),
                     sequence: record.sequence(),
+                    override_payload: None,
                 },
                 record,
             )
@@ -483,6 +484,7 @@ impl Lane<'_> {
                     shard,
                     extent: record.extent(),
                     sequence: record.sequence(),
+                    override_payload: None,
                 },
                 record,
             )

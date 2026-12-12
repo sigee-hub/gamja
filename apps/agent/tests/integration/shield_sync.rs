@@ -365,7 +365,7 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
                     200,
                     serde_json::to_vec(&*shield_h.lock()).unwrap(),
                 ),
-                "/v1/ctrl/events/ingest" => {
+                contracts::events::OUTBOX_INGEST_PATH => {
                     let evt: CloudEvent = serde_json::from_slice(&req.body).unwrap();
                     let rec = OutboxEventRecord {
                         seq: 1,
@@ -405,7 +405,10 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
     ))
     .unwrap();
     cfg.network.metrics_bind = None;
+    cfg.storage.media_class = placement::MediaClass::Nvme;
+    cfg.storage.nvme_shards_per_disk = 4;
     let node = AgentNode::start(cfg)?;
+    assert_eq!(node.microstore_router().shards().len(), 4);
 
     assert!(
         wait_until(5, || node.shield_detector().policy().min_burst_ops == 4),
@@ -437,6 +440,23 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
         &gw_key,
     )?
     .with_scope("user")?;
+
+    // The newly created bucket has no function or Auto-RAG rules. Its first object still
+    // enters the same durable dispatcher for the configured Controller webhook/SSE outbox.
+    let s3_key = "controller-outbox-probe";
+    obj_client.put_object_bytes(ds, s3_key, b"controller event", ObjectCondition::Any, &[])?;
+    assert!(
+        wait_until(5, || {
+            ingested_events.lock().iter().any(|event| {
+                event.event_type == contracts::events::data_plane_events::OBJECT_CREATED
+                    && event.source == "gamja/gw-s3"
+                    && event.data["bucket"] == "finance"
+                    && event.data["key"] == s3_key
+                    && event.data["dataset_id"] == ds.0
+            })
+        }),
+        "the configured Controller did not receive the S3 publication"
+    );
 
     let attacker = "static:AKIAATTACKER00000001";
     let benign_csv = b"id,dept,amt\n1,fin,100\n".repeat(1024);

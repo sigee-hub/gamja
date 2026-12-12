@@ -269,6 +269,20 @@ impl AuthzStore {
             .transpose()
     }
 
+    pub(crate) fn load_ns_boundary_cached(
+        &self,
+        ns: &str,
+        out: &mut std::collections::BTreeMap<String, Arc<NamespaceRecord>>,
+    ) -> Result<()> {
+        if out.contains_key(ns) {
+            return Ok(());
+        }
+        if let Some(rec) = self.get_namespace(ns)? {
+            out.insert(ns.to_owned(), Arc::new(rec));
+        }
+        Ok(())
+    }
+
     pub(super) fn load_json_with_raw<T: DeserializeOwned>(
         &self,
         store: &AuthTable,

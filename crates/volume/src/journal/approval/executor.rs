@@ -10,8 +10,8 @@ pub use barrier::BarrierGuard;
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor, Payload, PendingStatus,
-    Receipt, ReplicatedRecord, Schedule, check_footprint,
+    Access, ActiveSlot, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor, Payload,
+    PendingStatus, Receipt, ReplicatedRecord, Schedule, SlotReplacement, check_footprint,
 };
 #[cfg(test)]
 use super::{BatchRecord, MAX_BATCH};
@@ -200,6 +200,27 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     /// Remove the uncommitted suffix after `order` (see [`ApprovalJournal::truncate_after`]).
     pub fn truncate_after(&self, order: u64) -> Result<()> {
         self.journal.truncate_after(order)
+    }
+
+    /// Scan all uncheckpointed slots across both lanes (see [`ApprovalJournal::scan_active_slots`]).
+    pub fn scan_active_slots(&self) -> Result<(u64, [u64; 2], Vec<ActiveSlot>)> {
+        self.journal.scan_active_slots()
+    }
+
+    /// Inspect and atomically replace active journal slots without using any free ring slot.
+    pub fn apply_slot_replacements<R>(
+        &self,
+        plan: impl FnOnce(u64, [u64; 2], &[ActiveSlot]) -> Result<(Vec<SlotReplacement>, R)>,
+    ) -> Result<R> {
+        self.journal.apply_slot_replacements(plan)
+    }
+
+    /// Run `f` under both the replication gate and checkpoint scan lock.
+    pub fn with_slot_scan_gate<R>(
+        &self,
+        f: impl FnOnce(u64, [u64; 2], &[ActiveSlot]) -> Result<R>,
+    ) -> Result<R> {
+        self.journal.with_slot_scan_gate(f)
     }
 
     #[cfg(test)]

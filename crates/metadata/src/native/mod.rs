@@ -1,5 +1,6 @@
 //! Trusted embedded-owner publication. No cross-service transaction or durability shortcut.
 use crate::{MetadataStore, format::*};
+use contracts::s3_events::{S3EventPublicationSource, S3EventSeqGuard};
 use model::*;
 
 pub enum NativeCommit {
@@ -19,6 +20,7 @@ impl MetadataStore {
     pub fn checkpoint_object_cost(
         &self,
         object: &ObjectInfo,
+        source: Option<&S3EventPublicationSource>,
     ) -> Result<(volume::budget::WriteCost, volume::budget::WriteCost)> {
         let ObjectReference::Blob(receipt) = &object.reference else {
             return Err(Error::corruption(
@@ -37,10 +39,23 @@ impl MetadataStore {
             operations: 6,
             bytes: 3 * (obj_reg_key + op_reg_key) + 4 * reg_val,
         };
+        let extra_s3_evt = if let Some(source) = source {
+            volume::budget::WriteCost {
+                operations: 1,
+                bytes: 128
+                    + object.key.len()
+                    + source.bucket.len()
+                    + source.principal.len()
+                    + 256
+                    + contracts::s3_events::codec::MAX_CONTENT_TYPE_BYTES,
+            }
+        } else {
+            volume::budget::WriteCost::default()
+        };
         let row_cost = volume::budget::WriteCost {
             operations: 6,
             bytes: 3 * (obj_key_len + op_key_len) + 2 * value,
-        };
+        } + extra_s3_evt;
         Ok((reg_cost, row_cost))
     }
 
@@ -218,6 +233,12 @@ impl MetadataStore {
             let delta =
                 contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
             self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
+            let _s3_event_guard = self.stage_s3_created_event_in(
+                &tx,
+                object,
+                &request.application_metadata,
+                contracts::s3_events::ObjectCreatedKind::CompleteMultipartUpload,
+            )?;
             tx.commit()?;
         }
         Ok(result)
@@ -251,76 +272,78 @@ impl MetadataStore {
         let (previous, prev_size) = target.previous_state(&tx, &encoded)?;
         let receipt = prepare(&tx)?;
         let dataset = target.dataset;
+        let metadata_bytes = target.metadata;
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if let NativeCommit::Published(ref object) = result {
             let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
             self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+            let kind = if source.is_some() {
+                contracts::s3_events::ObjectCreatedKind::Copy
+            } else {
+                contracts::s3_events::publication_kind()
+                    .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put)
+            };
+            let _s3_event_guard =
+                self.stage_s3_created_event_in(&tx, object, metadata_bytes, kind)?;
             tx.commit()?;
         }
         Ok(result)
     }
 
-    /// Materialize already-approved objects in the shared checkpoint writer.
-    pub fn stage_native_objects<'store>(
+    /// Materialize one approved object in the shared checkpoint writer.
+    pub fn stage_native_object<'store>(
         &self,
         raw: volume::Transaction<'store>,
-        objects: &[&ObjectInfo],
+        object: &ObjectInfo,
+        source: Option<&S3EventPublicationSource>,
+        event_guards: &mut Vec<S3EventSeqGuard>,
         prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
     ) -> Result<volume::Transaction<'store>> {
         let tx = self.database.adopt_native_write(raw)?;
-        self.stage_native_objects_in(&tx, objects, prepare)?;
-        tx.into_staged_native()
-    }
-
-    fn stage_native_objects_in(
-        &self,
-        tx: &kv::WriteTransaction<'_>,
-        objects: &[&ObjectInfo],
-        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
-    ) -> Result<()> {
         let receipts = tx.with_native(prepare)?;
-        if objects.len() != receipts.len() {
-            return Err(Error::Corruption("checkpoint receipt count differs".into()));
+        let [receipt] = receipts.as_slice() else {
+            return Err(Error::corruption("checkpoint receipt count differs"));
+        };
+        if object.reference != ObjectReference::Blob(receipt.clone()) {
+            return Err(Error::corruption(
+                "checkpoint changed an acknowledged receipt",
+            ));
         }
-        let mut net_deltas: std::collections::BTreeMap<DatasetId, i64> =
-            std::collections::BTreeMap::new();
-        for (object, receipt) in objects.iter().zip(receipts) {
-            if object.reference != ObjectReference::Blob(receipt.clone()) {
-                return Err(Error::Corruption(
-                    "checkpoint changed an acknowledged receipt".into(),
-                ));
-            }
-            let target = NativeObjectTarget {
-                dataset: object.dataset_id,
-                key: &object.key,
-                condition: ObjectCondition::Any,
-                metadata: &object.application_metadata,
-            };
-            let encoded = target.encoded_key()?;
-            let (previous, prev_size) = target.previous_state(tx, &encoded)?;
-            if previous.checked_add(1) != Some(object.generation) {
-                return Err(Error::Corruption(
-                    "checkpoint changed an acknowledged generation".into(),
-                ));
-            }
-            if !matches!(
-                target.publish_in(tx, &encoded, previous, receipt, None)?,
-                NativeCommit::Published(_)
-            ) {
-                return Err(Error::Corruption(
-                    "checkpoint has an occupied operation identity".into(),
-                ));
-            }
-            let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
-            if delta != 0 {
-                let entry = net_deltas.entry(object.dataset_id).or_insert(0);
-                *entry = entry.saturating_add(delta);
-            }
+        let target = NativeObjectTarget {
+            dataset: object.dataset_id,
+            key: &object.key,
+            condition: ObjectCondition::Any,
+            metadata: &object.application_metadata,
+        };
+        let encoded = target.encoded_key()?;
+        let (previous, prev_size) = target.previous_state(&tx, &encoded)?;
+        if previous.checked_add(1) != Some(object.generation) {
+            return Err(Error::corruption(
+                "checkpoint changed an acknowledged generation",
+            ));
         }
-        for (dataset, delta) in net_deltas {
-            self.stage_dataset_bytes_delta(tx, dataset, delta)?;
+        if !matches!(
+            target.publish_in(&tx, &encoded, previous, receipt.clone(), None)?,
+            NativeCommit::Published(_)
+        ) {
+            return Err(Error::corruption(
+                "checkpoint has an occupied operation identity",
+            ));
         }
-        Ok(())
+        if let Some(source) = source {
+            event_guards.push(self.stage_s3_creation(
+                &tx,
+                receipt,
+                &object.key,
+                &object.application_metadata,
+                source,
+            )?);
+        }
+        let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
+        if delta != 0 {
+            self.stage_dataset_bytes_delta(&tx, object.dataset_id, delta)?;
+        }
+        tx.into_staged_native()
     }
 
     fn check_native_owner(&self, owner: [u8; 16]) -> Result<()> {

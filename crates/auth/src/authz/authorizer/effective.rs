@@ -2,9 +2,9 @@
 
 use super::Authorizer;
 use crate::authz::{
-    cache::{EffectiveCacheKey, session_digest},
+    cache::{CachedAuthorization, EffectiveCacheKey, session_digest},
     context::cache_identity_key,
-    types::{AuthzRequest, extract_s3_bucket_from_resource},
+    types::{AuthzRequest, ResourcePolicyRecord, extract_s3_bucket_from_resource},
 };
 use contracts::authz::{
     Arn, AuthMethod, AuthzDoc, EffectiveSet, EffectiveSetInput, PolicyKind, Principal,
@@ -20,7 +20,8 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         policy_epoch: u64,
         resource_epoch: u64,
-    ) -> Result<Arc<EffectiveSet>> {
+        capture_owner: bool,
+    ) -> Result<CachedAuthorization> {
         let bucket = extract_s3_bucket_from_resource(req.resource);
         let principal_or_role_id = cache_identity_key(principal);
         let sess_digest = session_digest(
@@ -37,21 +38,45 @@ impl Authorizer {
             resource_bucket: bucket.clone(),
         };
 
-        if let Some(hit) = self.cache.get_effective(&cache_key) {
-            return Ok(hit.set);
+        if let Some(hit) = self.cache.authorization(&cache_key)
+            && (!capture_owner || bucket.is_none() || hit.owner.is_some())
+        {
+            return Ok(hit);
         }
-
-        let input = self.build_effective_input(principal, req, bucket.as_deref())?;
-        let built = Arc::new(EffectiveSet::build(input)?);
-        self.cache.insert_effective(cache_key, Arc::clone(&built));
-        Ok(built)
+        let (resource_policy, owner) = match (bucket.as_deref(), capture_owner) {
+            (Some(bucket), true) => {
+                let (policy, owner) = self.store.get_s3_bucket_authorization(bucket)?;
+                (policy, Some(owner))
+            }
+            (Some(bucket), false) => (self.store.get_resource_policy(bucket)?, None),
+            (None, _) => (None, None),
+        };
+        let input = self.build_effective_input(principal, req, resource_policy)?;
+        let entry = CachedAuthorization {
+            set: Arc::new(EffectiveSet::build(input)?),
+            owner,
+        };
+        self.cache.insert_authorization(cache_key, entry.clone());
+        Ok(entry)
     }
 
-    pub(super) fn build_effective_input(
+    pub(super) fn build_live_effective_input(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
-        bucket: Option<&str>,
+    ) -> Result<EffectiveSetInput> {
+        let policy = extract_s3_bucket_from_resource(req.resource)
+            .map(|bucket| self.store.get_resource_policy(&bucket))
+            .transpose()?
+            .flatten();
+        self.build_effective_input(principal, req, policy)
+    }
+
+    fn build_effective_input(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        resource_policy: Option<ResourcePolicyRecord>,
     ) -> Result<EffectiveSetInput> {
         let mut input = EffectiveSetInput::default();
         let mut ns_boundaries = BTreeMap::new();
@@ -146,9 +171,7 @@ impl Authorizer {
             });
         }
 
-        if let Some(bucket_name) = bucket
-            && let Some(res_pol) = self.store.get_resource_policy(bucket_name)?
-        {
+        if let Some(res_pol) = resource_policy {
             self.store
                 .load_ns_boundary_cached(&res_pol.authoring_namespace, &mut ns_boundaries)?;
             let doc_id = Arn::s3_bucket(&res_pol.bucket).to_gamja_arn();

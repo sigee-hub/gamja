@@ -7,6 +7,48 @@ use contracts::auto_rag::{
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
+/// Compiled object-key filter for an enabled Auto-RAG policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyKeyFilter {
+    pub(super) prefix_filter: String,
+    pub(super) include_prefixes: Vec<String>,
+    pub(super) include_suffixes: Vec<String>,
+}
+
+impl PolicyKeyFilter {
+    pub(super) fn from_policy(policy: &AutoRagPolicy) -> Self {
+        Self {
+            prefix_filter: policy.prefix_filter.clone(),
+            include_prefixes: policy.include_prefixes.clone(),
+            include_suffixes: policy.include_suffixes.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, object_key: &str) -> bool {
+        if !object_key.starts_with(&self.prefix_filter) {
+            return false;
+        }
+        if !self.include_prefixes.is_empty()
+            && !self
+                .include_prefixes
+                .iter()
+                .any(|p| object_key.starts_with(p))
+        {
+            return false;
+        }
+        if !self.include_suffixes.is_empty()
+            && !self
+                .include_suffixes
+                .iter()
+                .any(|s| object_key.ends_with(s))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) fn build_toggle_policy(
     policy_id: &str,
     target_table: &str,

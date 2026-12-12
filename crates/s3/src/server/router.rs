@@ -21,9 +21,7 @@ impl S3 for Gateway {
         let bucket = req.input.bucket.clone();
         let key = req.input.key.clone();
         let size = req.input.content_length;
-        let event_ctx = crate::notification::EventRequestContext::from_request(&req);
         let res = crate::object::write::put(self, req).await?;
-        let event_ctx = event_ctx.with_response_headers(&res);
         let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
         crate::notification::emit_object_event(
             self,
@@ -32,7 +30,6 @@ impl S3 for Gateway {
             "s3:ObjectCreated:Put",
             size,
             etag,
-            &event_ctx,
         )
         .await;
         Ok(res)
@@ -55,9 +52,7 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         let bucket = req.input.bucket.clone();
         let key = req.input.key.clone();
-        let event_ctx = crate::notification::EventRequestContext::from_request(&req);
         let res = crate::object::write::delete(self, req).await?;
-        let event_ctx = event_ctx.with_response_headers(&res);
         crate::notification::emit_object_event(
             self,
             &bucket,
@@ -65,7 +60,6 @@ impl S3 for Gateway {
             "s3:ObjectRemoved:Delete",
             None,
             None,
-            &event_ctx,
         )
         .await;
         Ok(res)
@@ -75,10 +69,8 @@ impl S3 for Gateway {
         req: S3Request<DeleteObjectsInput>,
     ) -> S3Result<S3Response<DeleteObjectsOutput>> {
         let bucket = req.input.bucket.clone();
-        let event_ctx = crate::notification::EventRequestContext::from_request(&req);
         let (res, deleted_keys) =
             crate::object::write::delete_objects_with_outcomes(self, req).await?;
-        let event_ctx = event_ctx.with_response_headers(&res);
         for key in &deleted_keys {
             crate::notification::emit_object_event(
                 self,
@@ -87,7 +79,6 @@ impl S3 for Gateway {
                 "s3:ObjectRemoved:Delete",
                 None,
                 None,
-                &event_ctx,
             )
             .await;
         }
@@ -99,9 +90,11 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let bucket = req.input.bucket.clone();
         let key = req.input.key.clone();
-        let event_ctx = crate::notification::EventRequestContext::from_request(&req);
-        let res = crate::object::copy::copy(self, req).await?;
-        let event_ctx = event_ctx.with_response_headers(&res);
+        let res = super::with_publication_kind(
+            contracts::s3_events::ObjectCreatedKind::Copy,
+            crate::object::copy::copy(self, req),
+        )
+        .await?;
         let etag = res
             .output
             .copy_object_result
@@ -114,7 +107,6 @@ impl S3 for Gateway {
             "s3:ObjectCreated:Copy",
             None,
             etag,
-            &event_ctx,
         )
         .await;
         Ok(res)
@@ -167,9 +159,7 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
         let bucket = req.input.bucket.clone();
         let key = req.input.key.clone();
-        let event_ctx = crate::notification::EventRequestContext::from_request(&req);
         let res = crate::multipart::complete(self, req).await?;
-        let event_ctx = event_ctx.with_response_headers(&res);
         let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
         crate::notification::emit_object_event(
             self,
@@ -178,7 +168,6 @@ impl S3 for Gateway {
             "s3:ObjectCreated:CompleteMultipartUpload",
             None,
             etag,
-            &event_ctx,
         )
         .await;
         Ok(res)

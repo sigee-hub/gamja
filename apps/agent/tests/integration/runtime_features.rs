@@ -1191,6 +1191,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
             BranchDiffEntry, BranchDiffKind, BranchRef, DiffBranchReq, MergeBranchReq, MergeReport,
             MergeStrategy,
         },
+        events::{OUTBOX_INGEST_PATH, OutboxEventRecord, data_plane_events},
         projection::{
             CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
             ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
@@ -1229,8 +1230,11 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
 
     let table_catalog = Arc::new(Mutex::new(Vec::<DescribeTableReply>::new()));
     let controller_catalog = Arc::clone(&table_catalog);
+    let ingested = Arc::new(Mutex::new(Vec::new()));
+    let ingested_by_handler = Arc::clone(&ingested);
     let ctrl_handler = Arc::new(move |req: transport::ControllerHttpRequest| {
         let catalog = Arc::clone(&controller_catalog);
+        let ingested = Arc::clone(&ingested_by_handler);
         Box::pin(async move {
             match req.path.as_str() {
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
@@ -1319,6 +1323,22 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                     })
                     .unwrap(),
                 ),
+                OUTBOX_INGEST_PATH => {
+                    assert_eq!(
+                        req.peer.as_ref().map(|peer| peer.role),
+                        Some(PeerRole::Agent)
+                    );
+                    let event: CloudEvent = serde_json::from_slice(&req.body).unwrap();
+                    event.validate().unwrap();
+                    let mut ingested = ingested.lock();
+                    ingested.push(event.clone());
+                    let record = OutboxEventRecord {
+                        seq: ingested.len() as u64,
+                        event,
+                        created_at_ms: model::time::now_ms(),
+                    };
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&record).unwrap())
+                }
                 _ => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
             }
         })
@@ -1349,7 +1369,6 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     let ctrl_pool = DirectPeerPool::new_mtls(&ca_pem, &ctrl_cert, &ctrl_key)?;
     let con_pool = DirectPeerPool::new_mtls(&ca_pem, &con_cert, &con_key)?;
     let nfs_pool = DirectPeerPool::new_mtls(&ca_pem, &nfs_cert, &nfs_key)?;
-    let s3_pool = DirectPeerPool::new_mtls(&ca_pem, &s3_cert, &s3_key)?;
     let t = Duration::from_secs(5);
     let admin = ControllerClient::connect_mtls(
         vec![format!("https://{}", ctrl_srv.address())],
@@ -1448,7 +1467,6 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     // 2. Real Auto-RAG SSOT across Controller mTLS <-> Console mTLS <-> live AutoRagRuntime!
     let ctrl_rag = ctrl_pool.autorag_client(node.rpc_addr(), t)?;
     let con_rag = con_pool.autorag_client(node.rpc_addr(), t)?;
-    let s3_rag = s3_pool.autorag_client(node.rpc_addr(), t)?;
     let s3_objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -1523,6 +1541,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         )?
         .dataset,
     );
+    node.s3_event_dispatcher().unwrap().registry().refresh()?;
     s3_objs.put_object_bytes(
         kb_ds,
         "docs/hello.md",
@@ -1530,19 +1549,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         ObjectCondition::Any,
         &[],
     )?;
-    let evt = CloudEvent::new(
-        "evt-3way-1",
-        "gamja/gw-s3",
-        "io.gamja.storage.object.put",
-        1_700_000_001_000,
-        "kbase/docs/hello.md",
-        EventSeverity::Info,
-        json!({"bucket": "kbase", "key": "docs/hello.md", "dataset_id": kb_ds.0, "etag": "et-3way"}),
-    );
-    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
-        event: evt,
-        dataset_hint_id: Some(kb_ds.0),
-    })?;
+    assert!(wait_for(5, || {
+        ingested.lock().iter().any(|event| {
+            event.event_type == data_plane_events::OBJECT_CREATED
+                && event.subject == "kbase/docs/hello.md"
+                && event.data["dataset_id"].as_u64() == Some(kb_ds.0)
+        })
+    }));
     assert!(wait_for(5, || {
         con_rag
             .call(&AutoRagRpcReq::GetStatus {
@@ -1636,19 +1649,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         ObjectCondition::Any,
         &[],
     )?;
-    let evt_after_disable = CloudEvent::new(
-        "evt-3way-2",
-        "gamja/gw-s3",
-        "io.gamja.storage.object.put",
-        1_700_000_002_000,
-        "kbase/docs/after-disable.md",
-        EventSeverity::Info,
-        json!({"bucket": "kbase", "key": "docs/after-disable.md", "dataset_id": kb_ds.0, "etag": "et-3way-2"}),
-    );
-    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
-        event: evt_after_disable,
-        dataset_hint_id: Some(kb_ds.0),
-    })?;
+    assert!(wait_for(5, || {
+        ingested.lock().iter().any(|event| {
+            event.event_type == data_plane_events::OBJECT_CREATED
+                && event.subject == "kbase/docs/after-disable.md"
+                && event.data["dataset_id"].as_u64() == Some(kb_ds.0)
+        })
+    }));
     let drained = match ctrl_rag.call(&AutoRagRpcReq::DrainNow)? {
         AutoRagRpcResp::Drained(n) => n,
         other => panic!("unexpected autorag drain reply: {other:?}"),

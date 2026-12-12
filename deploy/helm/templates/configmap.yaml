@@ -24,6 +24,9 @@ data:
     join_candidates = {{ include "gamja.candidatePaths" . }}
     {{- end }}
     allow_console_admin = {{ .Values.agent.allowConsoleAdmin }}
+    {{- if and .Values.s3.enabled .Values.function.enabled }}
+    s3_function_endpoint = {{ printf "https://%s-gw-function:%d" $fullname (int .Values.function.port) | quote }}
+    {{- end }}
     {{- if .Values.idVault.enabled }}
     id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
     {{- end }}

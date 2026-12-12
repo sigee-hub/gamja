@@ -26,10 +26,20 @@ const CHECKPOINT_RESOURCE_BACKOFF: ExponentialBackoff = ExponentialBackoff::from
 const WORKER_STATE_BYTES: usize = 4096;
 const MAX_STOPPING_CONTENTION_RETRIES: usize = 200;
 
-#[derive(Default)]
 struct CheckpointSignalState {
+    ready: bool,
     stopped: bool,
     failed: bool,
+}
+
+impl Default for CheckpointSignalState {
+    fn default() -> Self {
+        Self {
+            ready: true,
+            stopped: false,
+            failed: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -39,8 +49,33 @@ struct CheckpointSignal {
 }
 
 impl CheckpointSignal {
+    #[cfg(test)]
     fn new() -> Self {
-        Self::default()
+        Self::with_ready(true)
+    }
+
+    fn with_ready(ready: bool) -> Self {
+        Self {
+            state: Mutex::new(CheckpointSignalState {
+                ready,
+                stopped: false,
+                failed: false,
+            }),
+            wakeup: Condvar::new(),
+        }
+    }
+
+    fn signal_ready(&self) {
+        let mut state = self.state.lock();
+        state.ready = true;
+        self.wakeup.notify_all();
+    }
+
+    fn wait_until_ready(&self) {
+        let mut state = self.state.lock();
+        while !state.ready && !state.stopped && !state.failed {
+            self.wakeup.wait(&mut state);
+        }
     }
 
     fn is_stopped(&self) -> bool {
@@ -129,23 +164,52 @@ impl Drop for PanicGuard<'_> {
 
 impl ApprovalWorkers {
     pub fn start(owners: &[(&Owner, usize)]) -> Result<Self> {
+        Self::start_with_checkpoint_ready(owners, true)
+    }
+
+    /// Start dispatch workers immediately while deferring background checkpoint execution until
+    /// [`Self::enable_checkpoints`] is called (used so startup hooks like the S3 event subscriber
+    /// registry attach before uncheckpointed approval-journal replay runs).
+    pub fn start_deferred_checkpoints(owners: &[(&Owner, usize)]) -> Result<Self> {
+        Self::start_with_checkpoint_ready(owners, false)
+    }
+
+    fn start_with_checkpoint_ready(owners: &[(&Owner, usize)], ready: bool) -> Result<Self> {
         let failed = Arc::new(AtomicBool::new(false));
         let set = Self {
             workers: Mutex::new(Vec::new()),
             failed,
         };
         for &(owner, requested_dispatch) in owners {
-            set.attach_owner(owner, requested_dispatch)?;
+            set.attach_owner_inner(owner, requested_dispatch, ready)?;
         }
         Ok(set)
     }
 
+    /// Release deferred checkpoint workers so pending approval-journal entries begin checkpointing.
+    pub fn enable_checkpoints(&self) {
+        let guard = self.workers.lock();
+        for worker in guard.iter() {
+            worker.checkpoint_signal.signal_ready();
+            worker.runtime.notify_checkpoint();
+        }
+    }
+
     pub fn attach_owner(&self, owner: &Owner, requested_dispatch: usize) -> Result<()> {
+        self.attach_owner_inner(owner, requested_dispatch, true)
+    }
+
+    fn attach_owner_inner(
+        &self,
+        owner: &Owner,
+        requested_dispatch: usize,
+        checkpoint_ready: bool,
+    ) -> Result<()> {
         let index = self.workers.lock().len();
         let runtime = owner.runtime();
         let dispatch_count = requested_dispatch.clamp(1, 2);
         let memory = runtime.reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
-        let checkpoint_signal = Arc::new(CheckpointSignal::new());
+        let checkpoint_signal = Arc::new(CheckpointSignal::with_ready(checkpoint_ready));
         let mut entry = RuntimeWorkers {
             runtime: runtime.clone(),
             checkpoint_signal: checkpoint_signal.clone(),
@@ -361,6 +425,7 @@ fn run_checkpoint_loop(
     failed: &AtomicBool,
     publication_retry_interval: Duration,
 ) {
+    checkpoint_signal.wait_until_ready();
     let batch = driver.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;

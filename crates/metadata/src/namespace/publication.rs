@@ -177,6 +177,17 @@ impl NamespacePublication for MetadataStore {
                 crate::operation::PreconditionRejectionPolicy::AbortPending,
             )? {
                 crate::operation::CommitRecordOutcome::Committed(committed) => {
+                    let _s3_event_guard = if committed.mutation != ObjectMutation::Replayed {
+                        self.stage_s3_created_event_in(
+                            &tx,
+                            &committed.object,
+                            &request.application_metadata,
+                            contracts::s3_events::publication_kind()
+                                .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put),
+                        )?
+                    } else {
+                        None
+                    };
                     if tx.commit_checked()? {
                         return Ok(committed);
                     }

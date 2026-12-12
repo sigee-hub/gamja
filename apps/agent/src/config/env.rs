@@ -97,6 +97,10 @@ impl AgentConfig {
             |s| Ok(PathBuf::from(s)),
         )?;
         env.set_opt_path(env::TLS_DIR, &mut self.security.tls_dir);
+        env.set_opt_str(
+            env::S3_FUNCTION_ENDPOINT,
+            &mut self.network.s3_function_endpoint,
+        );
         env.set_bool(
             "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
             &mut self.security.allow_console_admin,

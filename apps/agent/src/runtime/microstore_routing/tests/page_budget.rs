@@ -604,7 +604,7 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
         QuorumConfig::new(GROUP, b.id, term),
         vec![a.peer(), c.peer()],
     )?;
-    b.router.replace_quorum_all(&promoted);
+    b.router.replace_quorum_all(&promoted)?;
     let mut b_workers = b.start_workers()?;
     let tables = b.tables();
     let runtime = tables.engine_for_table(gsi_id)?;

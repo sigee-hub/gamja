@@ -108,14 +108,21 @@ impl ReplicationCluster {
             return Err(err);
         }
         let mut prev_rt_coords = Vec::new();
-        for lane in &self.engines.lanes {
-            if let Some(coord) = coordinators.get(&lane.shard_id)
-                && let Some(old) = lane.runtime.replace_quorum(Arc::clone(coord))
-            {
-                prev_rt_coords.push(old);
+        let install = (|| {
+            for lane in &self.engines.lanes {
+                if let Some(coord) = coordinators.get(&lane.shard_id)
+                    && let Some(old) = lane.runtime.replace_quorum(Arc::clone(coord))?
+                {
+                    prev_rt_coords.push(old);
+                }
             }
-        }
-        if let Err(err) = self.engines.microstore_router.reconcile_routes() {
+            self.engines.microstore_router.reconcile_routes()?;
+            self.engines
+                .microstore_router
+                .refresh_s3_event_subscribers()?;
+            self.engines.microstore_router.migrate_s3_descriptors_all()
+        })();
+        if let Err(err) = install {
             let _ = self
                 .engines
                 .microstore_router

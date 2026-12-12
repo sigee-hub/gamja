@@ -5,7 +5,7 @@ use contracts::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -109,7 +109,7 @@ impl FileEntry {
 
 #[derive(Clone, Default)]
 pub(super) struct DatasetEntry {
-    pub(super) buckets: usize,
+    pub(super) buckets: BTreeSet<Arc<str>>,
     pub(super) share: Option<Arc<Container>>,
     pub(super) route: Option<Arc<dyn ObjectService>>,
 }
@@ -199,7 +199,9 @@ impl ActiveSet {
         self.map_mut(c.kind).insert(c.name.clone(), c.clone());
         let dataset = self.datasets.entry(c.dataset).or_default();
         match c.kind {
-            Kind::Bucket => dataset.buckets += 1,
+            Kind::Bucket => {
+                dataset.buckets.insert(Arc::from(c.name.as_str()));
+            }
             Kind::Share => {
                 dataset.share = Some(c.clone());
                 dataset.route = route;
@@ -213,14 +215,16 @@ impl ActiveSet {
         let c = self.map_mut(kind).remove(name)?;
         let dataset = self.datasets.get_mut(&c.dataset)?;
         match kind {
-            Kind::Bucket => dataset.buckets = dataset.buckets.saturating_sub(1),
+            Kind::Bucket => {
+                dataset.buckets.remove(c.name.as_str());
+            }
             Kind::Share => {
                 dataset.share = None;
                 dataset.route = None;
                 self.slots.remove(&c.slot);
             }
         }
-        if dataset.buckets == 0 && dataset.share.is_none() {
+        if dataset.buckets.is_empty() && dataset.share.is_none() {
             self.datasets.remove(&c.dataset);
         }
         Some(c)

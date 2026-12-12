@@ -53,7 +53,7 @@ pub(crate) async fn handle_request(
     let path = route_path.as_str();
     match path {
         "/v1/ctrl/events/outbox"
-        | "/v1/ctrl/events/ingest"
+        | contracts::events::OUTBOX_INGEST_PATH
         | "/v1/ctrl/events/replay"
         | "/v1/events/stream"
         | "/v1/ctrl/events/stream" => {

@@ -4,9 +4,9 @@
 use contracts::{
     sqs::{GetQueueUrlReq, SendMessageReq, SqsPort, parse_queue_arn},
     table::{
-        AttributeType, AttributeValue, EnsurePlatformTableSpec, EnsurePlatformTablesRequest,
-        GetItemReq, KeyAttribute, KeyScalar, KeySchema, PlatformService, PlatformTableEnsurePort,
-        PutItemReq, ReturnValues, TableId, TableKey, TablePort,
+        AttributeValue, EnsurePlatformTablesRequest, GetItemReq, KeyScalar,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
+        platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
 use model::Result;
@@ -17,24 +17,9 @@ use s3::notification::{
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use transport::{AgentPool, PooledTableClient, SqsRpcClient};
 
-pub const S3_NOTIFICATIONS_TABLE: &str = "_gamja.s3.notifications";
-
 fn notifications_table_spec() -> EnsurePlatformTablesRequest {
     EnsurePlatformTablesRequest {
-        tables: vec![EnsurePlatformTableSpec {
-            name: S3_NOTIFICATIONS_TABLE.to_owned(),
-            service: PlatformService::S3,
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".to_owned(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            ttl: None,
-        }],
+        tables: vec![s3_notifications_spec()],
     }
 }
 

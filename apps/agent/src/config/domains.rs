@@ -77,6 +77,8 @@ pub struct AgentNetworkConfig {
     pub max_blocking_workers: usize,
     #[serde(default = "default_drain_secs")]
     pub drain_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_function_endpoint: Option<String>,
 }
 
 impl Default for AgentNetworkConfig {
@@ -89,6 +91,7 @@ impl Default for AgentNetworkConfig {
             heartbeat_interval_ms: default_heartbeat_ms(),
             max_blocking_workers: default_workers(),
             drain_timeout_seconds: default_drain_secs(),
+            s3_function_endpoint: None,
         }
     }
 }
@@ -101,7 +104,12 @@ impl AgentNetworkConfig {
             self.heartbeat_interval_ms,
             self.max_blocking_workers,
             self.drain_timeout_seconds,
-        )
+        )?;
+        if let Some(url) = self.s3_function_endpoint.as_deref() {
+            gateway_kit::http::parse_and_validate_cluster_endpoint(url, None)
+                .map_err(|e| Error::invalid_input("invalid s3_function_endpoint", e))?;
+        }
+        Ok(())
     }
 }
 

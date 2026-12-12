@@ -5,6 +5,7 @@ use contracts::{
     NamespacePort, ObjectCloning, ObjectPublication, ObjectService,
     frames::{FrameSink, VerifiedFrameSource},
     puts::{BufferedPut, PutPreparation, VerifiedBufferedPut},
+    s3_events::{ObjectCreatedKind, publication_kind},
     shard::ReadReply,
 };
 use model::{
@@ -30,6 +31,16 @@ struct SharedObjects {
 }
 
 impl SharedObjects {
+    fn native_objects(&self) -> crate::objects::SmallObjects {
+        let pool = &self.runtime.bound.pool;
+        crate::objects::SmallObjects::new(
+            pool.objects.clone(),
+            pool.metadata.clone(),
+            pool.blob.clone(),
+            crate::blob::MAX_SMALL_BYTES,
+        )
+    }
+
     fn check_put(
         &self,
         dataset: DatasetId,
@@ -50,7 +61,7 @@ impl SharedObjects {
         crate::storage::check_condition(condition, current.as_ref())
     }
 
-    fn put_approved(
+    fn put_small(
         &self,
         dataset: DatasetId,
         key: &str,
@@ -58,6 +69,24 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
+        if publication_kind() == Some(ObjectCreatedKind::Copy) {
+            // A streamed Copy must publish its namespace entry and outbox record before it
+            // returns, just like a native clone. The PUT journal publishes at checkpoint.
+            self.runtime.require_writable()?;
+            let footprint = self.runtime.object_footprint(dataset, key)?;
+            let _barrier = self.runtime.enter_barrier(footprint)?;
+            self.runtime.settle_pending(|| {
+                self.runtime
+                    .bound
+                    .shared
+                    .objects
+                    .has_pending_key(dataset, key)
+            })?;
+            return self
+                .native_objects()
+                .put_object_bytes(dataset, key, &body, condition, metadata);
+        }
+
         for attempt in 0..3 {
             let completion = self
                 .runtime
@@ -211,7 +240,7 @@ impl ObjectService for SharedObjects {
             &self.runtime.bound.pool.store,
         )?;
         if prefix.len() <= crate::blob::MAX_SMALL_BYTES {
-            self.put_approved(dataset, key, Bytes::from(prefix), condition, metadata)
+            self.put_small(dataset, key, Bytes::from(prefix), condition, metadata)
         } else {
             self.put_streaming(
                 dataset,
@@ -238,7 +267,7 @@ impl ObjectService for SharedObjects {
         }
         let _memory = self.runtime.bound.pool.store.reserve_memory(bytes.len())?;
         let body = Bytes::copy_from_slice(bytes);
-        self.put_approved(dataset, key, body, condition, metadata)
+        self.put_small(dataset, key, body, condition, metadata)
     }
 
     fn put_verified_buffered(
@@ -263,7 +292,7 @@ impl ObjectService for SharedObjects {
         }
         self.check_put(dataset, key, condition, metadata)?;
         let bytes = input.into_bytes();
-        self.put_approved(dataset, key, bytes, condition, metadata)
+        self.put_small(dataset, key, bytes, condition, metadata)
     }
 
     fn get_range(
@@ -406,13 +435,8 @@ impl ObjectPublication for SharedObjects {
                 .objects
                 .has_pending_key(request.dataset_id, &request.key)
         })?;
-        let publisher = crate::objects::SmallObjects::new(
-            self.runtime.bound.pool.objects.clone(),
-            self.runtime.bound.pool.metadata.clone(),
-            self.runtime.bound.pool.blob.clone(),
-            crate::blob::MAX_SMALL_BYTES,
-        );
-        publisher.put_composed_once(request, domain, sources)
+        self.native_objects()
+            .put_composed_once(request, domain, sources)
     }
 }
 
@@ -444,13 +468,8 @@ impl ObjectCloning for SharedObjects {
                 || objects.has_pending_key(source.dataset_id, target)?
                 || objects.is_pending_reference(source)?)
         })?;
-        let cloner = crate::objects::SmallObjects::new(
-            self.runtime.bound.pool.objects.clone(),
-            self.runtime.bound.pool.metadata.clone(),
-            self.runtime.bound.pool.blob.clone(),
-            crate::blob::MAX_SMALL_BYTES,
-        );
-        cloner.clone_object(domain, source, target, condition, metadata)
+        self.native_objects()
+            .clone_object(domain, source, target, condition, metadata)
     }
 
     fn compose_objects(
@@ -474,13 +493,8 @@ impl ObjectCloning for SharedObjects {
                 .objects
                 .has_pending_key(first.dataset_id, target)
         })?;
-        let cloner = crate::objects::SmallObjects::new(
-            self.runtime.bound.pool.objects.clone(),
-            self.runtime.bound.pool.metadata.clone(),
-            self.runtime.bound.pool.blob.clone(),
-            crate::blob::MAX_SMALL_BYTES,
-        );
-        cloner.compose_objects(domain, sources, target, condition, metadata)
+        self.native_objects()
+            .compose_objects(domain, sources, target, condition, metadata)
     }
 }
 

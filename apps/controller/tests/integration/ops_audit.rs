@@ -847,7 +847,7 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
         EventSeverity::Info,
         json!({"bucket": "finance", "key": "report.csv", "dataset_id": 10, "size": 4096}),
     );
-    let ingest_resp = api.post_json(&s3_peer, "/v1/ctrl/events/ingest", &obj_evt);
+    let ingest_resp = api.post_json(&s3_peer, contracts::events::OUTBOX_INGEST_PATH, &obj_evt);
     assert_eq!(ingest_resp.status, 200);
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -892,7 +892,11 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
     };
     let shield_evt = shield_payload
         .to_cloud_event("shield-agent-1700000000001-000001", "gamja/agent/agent-1")?;
-    let shield_resp = api.post_json(&agent_peer, "/v1/ctrl/events/ingest", &shield_evt);
+    let shield_resp = api.post_json(
+        &agent_peer,
+        contracts::events::OUTBOX_INGEST_PATH,
+        &shield_evt,
+    );
     assert_eq!(shield_resp.status, 200);
 
     let status = admin.shield_status()?;

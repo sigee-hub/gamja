@@ -186,8 +186,8 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         executor
             .checkpoint_prepared(
                 2,
-                |_| Ok(()),
-                |_, tx, p, r, d| checkpoint(tx, &pool, p, r, d),
+                |_| Ok(std::cell::RefCell::new(Vec::new())),
+                |guards, tx, p, r, d| checkpoint(tx, &pool, p, r, d, &mut guards.borrow_mut()),
                 |cut| view.retire(cut)
             )?
             .count(),
@@ -227,8 +227,8 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         executor
             .checkpoint_prepared(
                 1,
-                |_| Ok(()),
-                |_, tx, p, r, d| checkpoint(tx, &pool, p, r, d),
+                |_| Ok(std::cell::RefCell::new(Vec::new())),
+                |guards, tx, p, r, d| checkpoint(tx, &pool, p, r, d, &mut guards.borrow_mut()),
                 |cut| view.retire(cut)
             )?
             .count(),

@@ -19,6 +19,7 @@
 //!   - [`OrphanShardGc`] (grace-windowed `delete_shard` sweep + fail-closed local reverse-scrub)
 
 mod applier;
+mod applier_supersede;
 mod catchup;
 mod election;
 #[cfg(feature = "tier2-slab")]
@@ -68,7 +69,7 @@ pub use orphan_gc::{
     OrphanShardGcConfig, RetireSlabReport, ReverseScrubReport, SweepPendingDeletesReport,
 };
 pub use placement_policy::placement_policy_from_record;
-pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
+pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer, StampQuorumOutcome};
 #[cfg(feature = "tier2-slab")]
 pub use slab::{
     BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, ProbedStripe,

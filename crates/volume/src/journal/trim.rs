@@ -55,10 +55,10 @@ impl Shard {
     /// [`Error::Conflict`]. A failure after the marker is durable fences the shard.
     pub(in crate::journal) fn trim_after(&self, keep: u64) -> Result<()> {
         let _writer = self.lock_writer()?;
-        let Some((removal, kept)) = self.stage_removal(keep)? else {
+        let Some((removal, kept, trimmed_overrides)) = self.stage_removal(keep)? else {
             return Ok(());
         };
-        self.complete_removal(removal, kept)
+        self.complete_removal(removal, kept, &trimmed_overrides)
             .inspect_err(|_| self.fence())
     }
 
@@ -70,7 +70,7 @@ impl Shard {
     }
 
     /// Durably record the removal (and any surviving batch head) without touching the ring.
-    fn stage_removal(&self, keep: u64) -> Result<Option<(Removal, Cursor)>> {
+    fn stage_removal(&self, keep: u64) -> Result<Option<(Removal, Cursor, Vec<u64>)>> {
         let (checkpointed, committed) = {
             let state = self.state()?;
             (state.checkpointed, state.committed)
@@ -117,11 +117,13 @@ impl Shard {
         };
         let removal_key = self.identity.removal_key();
         let removal_value = self.identity.encode_removal(removal);
+        let mut trimmed_overrides = Vec::new();
         self.store
             .transaction_wait(TRIM_WRITER_WAIT, |tx| {
                 for start in &voided_heads {
                     tx.delete(&self.identity.batch_head_key(*start))?;
                 }
+                trimmed_overrides = self.stage_trim_overrides(tx, keep, committed.sequence)?;
                 match head {
                     Some((start, Some(members))) => tx.put(
                         &self.identity.batch_head_key(start),
@@ -133,11 +135,17 @@ impl Shard {
                 tx.put(&removal_key, &removal_value)
             })
             .inspect_err(|_| self.fence())?;
-        Ok(Some((removal, kept)))
+        Ok(Some((removal, kept, trimmed_overrides)))
     }
 
     /// Clear the void range of a durable removal, rewind the payload tail, and retire the marker.
-    fn complete_removal(&self, removal: Removal, kept: Cursor) -> Result<()> {
+    fn complete_removal(
+        &self,
+        removal: Removal,
+        kept: Cursor,
+        trimmed_overrides: &[u64],
+    ) -> Result<()> {
+        self.clear_override_bits(trimmed_overrides);
         self.clear_void(removal)?;
         self.io.segments.rewind_tail(kept.tail)?;
         self.retire_removal()?;

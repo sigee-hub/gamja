@@ -132,48 +132,43 @@ impl AuthzStore {
             ));
         }
         let key = bucket_owner_s3_key(bucket);
-        cas_mutate(
-            &self.resources,
-            DEFAULT_CAS_RETRIES,
-            "authz bucket owner activate CAS contention",
-            || {
-                let Some((mut rec, raw)) =
-                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
-                else {
-                    return Err(Error::Conflict(
-                        "bucket ownership reservation missing during activation".into(),
-                    ));
-                };
-                if rec.state == BucketOwnerState::Active
-                    && rec.generation == generation
-                    && rec.bucket_id.as_deref() == Some(bucket_id)
-                    && rec.creation_token.as_deref() == Some(creation_token)
-                {
-                    return Ok(CasStep::Done(rec));
-                }
-                if rec.generation != generation
-                    || rec.state != BucketOwnerState::Creating
-                    || rec.creation_token.as_deref() != Some(creation_token)
-                {
-                    return Err(Error::Conflict(
-                        "bucket ownership reservation superseded during activation".into(),
-                    ));
-                }
-                rec.bucket_id = Some(bucket_id.to_owned());
-                rec.state = BucketOwnerState::Active;
-                rec.attempt_id = None;
-                rec.lease_expires_at_ms = None;
-                let encoded = encode_json(&rec)?;
-                Ok(CasStep::Apply {
-                    changes: vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        encoded,
-                    )],
-                    output: rec,
-                })
-            },
-        )
+        self.commit_bucket_owner_visibility("authz bucket owner activate CAS contention", || {
+            let Some((mut rec, raw)) =
+                self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+            else {
+                return Err(Error::Conflict(
+                    "bucket ownership reservation missing during activation".into(),
+                ));
+            };
+            if rec.state == BucketOwnerState::Active
+                && rec.generation == generation
+                && rec.bucket_id.as_deref() == Some(bucket_id)
+                && rec.creation_token.as_deref() == Some(creation_token)
+            {
+                return Ok(CasStep::Done(rec));
+            }
+            if rec.generation != generation
+                || rec.state != BucketOwnerState::Creating
+                || rec.creation_token.as_deref() != Some(creation_token)
+            {
+                return Err(Error::Conflict(
+                    "bucket ownership reservation superseded during activation".into(),
+                ));
+            }
+            rec.bucket_id = Some(bucket_id.to_owned());
+            rec.state = BucketOwnerState::Active;
+            rec.attempt_id = None;
+            rec.lease_expires_at_ms = None;
+            let encoded = encode_json(&rec)?;
+            Ok(CasStep::Apply {
+                changes: vec![AuthRecordMutation::put(
+                    key.clone(),
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    encoded,
+                )],
+                output: rec,
+            })
+        })
     }
 
     /// Recover a create that crashed AFTER catalog publication (`dir.create`) and BEFORE
@@ -197,37 +192,32 @@ impl AuthzStore {
             return Ok(None);
         };
         let key = bucket_owner_s3_key(bucket);
-        cas_mutate(
-            &self.resources,
-            DEFAULT_CAS_RETRIES,
-            "authz bucket owner reconcile CAS contention",
-            || {
-                let Some((mut rec, raw)) =
-                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
-                else {
-                    return Ok(CasStep::Done(None));
-                };
-                if rec.state != BucketOwnerState::Creating
-                    || rec.bucket_id.is_some()
-                    || rec.creation_token.as_deref() != Some(live_token)
-                {
-                    return Ok(CasStep::Done(None));
-                }
-                rec.bucket_id = Some(live_bucket_id.to_owned());
-                rec.state = BucketOwnerState::Active;
-                rec.attempt_id = None;
-                rec.lease_expires_at_ms = None;
-                let encoded = encode_json(&rec)?;
-                Ok(CasStep::Apply {
-                    changes: vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        encoded,
-                    )],
-                    output: Some(rec),
-                })
-            },
-        )
+        self.commit_bucket_owner_visibility("authz bucket owner reconcile CAS contention", || {
+            let Some((mut rec, raw)) =
+                self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+            else {
+                return Ok(CasStep::Done(None));
+            };
+            if rec.state != BucketOwnerState::Creating
+                || rec.bucket_id.is_some()
+                || rec.creation_token.as_deref() != Some(live_token)
+            {
+                return Ok(CasStep::Done(None));
+            }
+            rec.bucket_id = Some(live_bucket_id.to_owned());
+            rec.state = BucketOwnerState::Active;
+            rec.attempt_id = None;
+            rec.lease_expires_at_ms = None;
+            let encoded = encode_json(&rec)?;
+            Ok(CasStep::Apply {
+                changes: vec![AuthRecordMutation::put(
+                    key.clone(),
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    encoded,
+                )],
+                output: Some(rec),
+            })
+        })
     }
 
     /// Release the in-flight lease on a `Creating` reservation while preserving its
@@ -342,9 +332,7 @@ impl AuthzStore {
     ) -> Result<Option<(u64, u64)>> {
         validate_bucket_name(bucket)?;
         let key = bucket_owner_s3_key(bucket);
-        cas_mutate(
-            &self.resources,
-            DEFAULT_CAS_RETRIES,
+        self.commit_bucket_owner_visibility(
             "authz bucket owner mark-deleting CAS contention",
             || {
                 let Some((mut rec, raw)) =
@@ -397,37 +385,32 @@ impl AuthzStore {
     ) -> Result<()> {
         validate_bucket_name(bucket)?;
         let key = bucket_owner_s3_key(bucket);
-        cas_mutate(
-            &self.resources,
-            DEFAULT_CAS_RETRIES,
-            "authz bucket owner restore CAS contention",
-            || {
-                let Some((mut rec, raw)) =
-                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
-                else {
-                    return Ok(CasStep::Done(()));
-                };
-                if rec.state != BucketOwnerState::Deleting
-                    || rec.generation != generation
-                    || rec.attempt_id != Some(attempt_id)
-                    || rec.bucket_id.as_deref() != Some(bucket_id)
-                {
-                    return Ok(CasStep::Done(()));
-                }
-                rec.state = BucketOwnerState::Active;
-                rec.attempt_id = None;
-                rec.lease_expires_at_ms = None;
-                let encoded = encode_json(&rec)?;
-                Ok(CasStep::Apply {
-                    changes: vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        encoded,
-                    )],
-                    output: (),
-                })
-            },
-        )
+        self.commit_bucket_owner_visibility("authz bucket owner restore CAS contention", || {
+            let Some((mut rec, raw)) =
+                self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+            else {
+                return Ok(CasStep::Done(()));
+            };
+            if rec.state != BucketOwnerState::Deleting
+                || rec.generation != generation
+                || rec.attempt_id != Some(attempt_id)
+                || rec.bucket_id.as_deref() != Some(bucket_id)
+            {
+                return Ok(CasStep::Done(()));
+            }
+            rec.state = BucketOwnerState::Active;
+            rec.attempt_id = None;
+            rec.lease_expires_at_ms = None;
+            let encoded = encode_json(&rec)?;
+            Ok(CasStep::Apply {
+                changes: vec![AuthRecordMutation::put(
+                    key.clone(),
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    encoded,
+                )],
+                output: (),
+            })
+        })
     }
 
     /// Phase 3 of `DeleteBucket`: remove the `Deleting` ownership record ONLY if its
@@ -467,6 +450,33 @@ impl AuthzStore {
                 })
             },
         )
+    }
+
+    fn commit_bucket_owner_visibility<T>(
+        &self,
+        msg: &'static str,
+        mut step: impl FnMut() -> Result<CasStep<T>>,
+    ) -> Result<T> {
+        let (out, next_epoch) = cas_mutate(&self.resources, DEFAULT_CAS_RETRIES, msg, || {
+            Ok(match step()? {
+                CasStep::Done(out) => CasStep::Done((out, None)),
+                CasStep::Apply {
+                    mut changes,
+                    output,
+                } => {
+                    let (next, _, epoch_change) = self.bump_resource_epoch_mutation()?;
+                    changes.push(epoch_change);
+                    CasStep::Apply {
+                        changes,
+                        output: (output, Some(next)),
+                    }
+                }
+            })
+        })?;
+        if let Some(next) = next_epoch {
+            self.local_epochs.observe_resource(next);
+        }
+        Ok(out)
     }
 
     /// Convenience helper for recording an active bucket ownership entry for a known `bucket_id`.

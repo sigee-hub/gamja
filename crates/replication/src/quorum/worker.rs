@@ -10,10 +10,14 @@ use super::{
 };
 use contracts::replication::{
     AuthorityTerm, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply,
-    ReadFenceRequest, ReplicateReply, ReplicatedBatch,
+    ReadFenceRequest, ReplicateReply, ReplicatedBatch, StampDescriptorFormatReply,
+    StampDescriptorFormatRequest, SupersedeDescriptorsReply, SupersedeDescriptorsRequest,
 };
 use model::{Error, ErrorKind};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(super) fn peer_worker_loop(
     shared: Arc<SharedState>,
@@ -55,6 +59,23 @@ pub(super) fn peer_worker_loop(
             }
             PeerCommand::ReadFence { request, votes } => {
                 handle_peer_read_fence(&shared, &track, client.as_ref(), request, &votes);
+            }
+            PeerCommand::SupersedeDescriptors { request, votes } => {
+                handle_peer_supersede(&shared, &track, client.as_ref(), &request, &votes);
+            }
+            PeerCommand::StampDescriptorFormat {
+                request,
+                votes,
+                peer_v1_remaining,
+            } => {
+                handle_peer_stamp(
+                    &shared,
+                    &track,
+                    client.as_ref(),
+                    request,
+                    &votes,
+                    &peer_v1_remaining,
+                );
             }
             PeerCommand::Barrier(barrier) => {
                 barrier.arrive();
@@ -222,6 +243,96 @@ fn handle_peer_read_fence(
             votes.record_success();
         }
         Ok(ReadFenceReply::StaleTerm { current_term }) => {
+            track.reachable.store(true, Ordering::Release);
+            shared.handle_stale_term(current_term);
+            votes.record_stale_term(current_term);
+        }
+        Err(error) => {
+            track.record_rpc_failure(&error);
+            votes.record_failure();
+        }
+    }
+}
+
+fn handle_peer_supersede(
+    shared: &SharedState,
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    request: &SupersedeDescriptorsRequest,
+    votes: &VoteState,
+) {
+    if shared.is_deposed() {
+        votes.record_failure();
+        return;
+    }
+    match client.supersede_descriptors(request) {
+        Ok(SupersedeDescriptorsReply::Applied { .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            votes.record_success();
+        }
+        Ok(SupersedeDescriptorsReply::StaleTerm { current_term }) => {
+            track.reachable.store(true, Ordering::Release);
+            shared.handle_stale_term(current_term);
+            votes.record_stale_term(current_term);
+        }
+        Err(error) => {
+            track.record_rpc_failure(&error);
+            votes.record_failure();
+        }
+    }
+}
+
+fn handle_peer_stamp(
+    shared: &SharedState,
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    request: StampDescriptorFormatRequest,
+    votes: &VoteState,
+    peer_v1_remaining: &AtomicBool,
+) {
+    if shared.is_deposed() {
+        votes.record_failure();
+        return;
+    }
+    let mut reply = client.stamp_descriptor_format(request);
+    if let Ok(StampDescriptorFormatReply::LogBehind {
+        committed_order, ..
+    }) = reply
+    {
+        match ship_log(
+            shared,
+            track,
+            client,
+            committed_order,
+            request.through_order,
+        ) {
+            ShipResult::Shipped => reply = client.stamp_descriptor_format(request),
+            ShipResult::StaleTerm(current_term) => {
+                shared.handle_stale_term(current_term);
+                votes.record_stale_term(current_term);
+                return;
+            }
+            ShipResult::Failed => {
+                votes.record_failure();
+                return;
+            }
+        }
+    }
+    match reply {
+        Ok(StampDescriptorFormatReply::Stamped { .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            votes.record_success();
+        }
+        Ok(StampDescriptorFormatReply::V1SlotsRemaining { .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            peer_v1_remaining.store(true, Ordering::Release);
+            votes.record_failure();
+        }
+        Ok(StampDescriptorFormatReply::LogBehind { .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            votes.record_failure();
+        }
+        Ok(StampDescriptorFormatReply::StaleTerm { current_term }) => {
             track.reachable.store(true, Ordering::Release);
             shared.handle_stale_term(current_term);
             votes.record_stale_term(current_term);

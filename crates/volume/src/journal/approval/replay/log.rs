@@ -340,7 +340,7 @@ impl ApprovalJournal {
 
     /// Hold the checkpoint lock so no proof slot of the scanned window is reused mid-read.
     #[allow(clippy::disallowed_types)]
-    fn scan_lock(&self) -> Result<MutexGuard<'_, ()>> {
+    pub(super) fn scan_lock(&self) -> Result<MutexGuard<'_, ()>> {
         self.checkpoint.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("approval checkpoint lock poisoned".into())

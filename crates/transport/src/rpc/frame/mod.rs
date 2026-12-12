@@ -72,6 +72,8 @@ pub mod opcode {
     pub const QUORUM_VOTE: u8 = 0x16;
     pub const PLATFORM_TABLE_OP: u8 = 0x17;
     pub const PLATFORM_TABLE_ENSURE: u8 = 0x18;
+    pub const QUORUM_SUPERSEDE: u8 = 0x19;
+    pub const QUORUM_STAMP: u8 = 0x1A;
 
     // P1: Foreground data & metadata planes
     pub const BLOCK: u8 = 0x20;

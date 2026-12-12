@@ -132,6 +132,43 @@ impl QuorumReplica for MockQuorum {
             has_more: false,
         })
     }
+    fn supersede_descriptors(
+        &self,
+        r: &contracts::replication::SupersedeDescriptorsRequest,
+    ) -> Result<contracts::replication::SupersedeDescriptorsReply> {
+        r.validate()?;
+        let cur = *self.1.lock().unwrap();
+        if r.term < cur {
+            return Ok(
+                contracts::replication::SupersedeDescriptorsReply::StaleTerm { current_term: cur },
+            );
+        }
+        Ok(contracts::replication::SupersedeDescriptorsReply::Applied {
+            term: r.term,
+            outcomes: vec![contracts::replication::SupersedeOutcome::Applied; r.commands.len()],
+        })
+    }
+    fn stamp_descriptor_format(
+        &self,
+        r: contracts::replication::StampDescriptorFormatRequest,
+    ) -> Result<contracts::replication::StampDescriptorFormatReply> {
+        r.validate()?;
+        let cur = *self.1.lock().unwrap();
+        if r.term < cur {
+            return Ok(
+                contracts::replication::StampDescriptorFormatReply::StaleTerm { current_term: cur },
+            );
+        }
+        if r.through_order > 2 {
+            return Ok(
+                contracts::replication::StampDescriptorFormatReply::LogBehind {
+                    term: r.term,
+                    committed_order: 2,
+                },
+            );
+        }
+        Ok(contracts::replication::StampDescriptorFormatReply::Stamped { term: r.term })
+    }
 }
 
 #[test]
@@ -177,6 +214,50 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
             term: AuthorityTerm(2),
             durable_order: 2,
             durable_term: AuthorityTerm(2)
+        }
+    );
+    assert_eq!(
+        cli.supersede_descriptors(&contracts::replication::SupersedeDescriptorsRequest {
+            group: grp(1),
+            term: AuthorityTerm(2),
+            leader: rep(1),
+            commands: vec![contracts::replication::SupersedeDescriptor {
+                shard_id: 0,
+                lane: 0,
+                slot: 1,
+                order: 1,
+                expected_v1_digest: [0x22; 32],
+                v2_bytes: bytes::Bytes::from_static(b"v2-bytes"),
+            }],
+        })?,
+        contracts::replication::SupersedeDescriptorsReply::Applied {
+            term: AuthorityTerm(2),
+            outcomes: vec![contracts::replication::SupersedeOutcome::Applied],
+        }
+    );
+    assert_eq!(
+        cli.stamp_descriptor_format(contracts::replication::StampDescriptorFormatRequest {
+            group: grp(1),
+            term: AuthorityTerm(2),
+            leader: rep(1),
+            shard_id: 0,
+            through_order: 2,
+        })?,
+        contracts::replication::StampDescriptorFormatReply::Stamped {
+            term: AuthorityTerm(2),
+        }
+    );
+    assert_eq!(
+        cli.stamp_descriptor_format(contracts::replication::StampDescriptorFormatRequest {
+            group: grp(1),
+            term: AuthorityTerm(2),
+            leader: rep(1),
+            shard_id: 0,
+            through_order: 3,
+        })?,
+        contracts::replication::StampDescriptorFormatReply::LogBehind {
+            term: AuthorityTerm(2),
+            committed_order: 2,
         }
     );
     let vote = VoteRequest {

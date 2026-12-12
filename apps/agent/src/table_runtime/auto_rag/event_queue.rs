@@ -20,6 +20,34 @@ use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded};
 impl AutoRagRuntime {
     /// Non-blocking enqueue onto the bounded P2 Auto-RAG queue (`Ok(false)` when full).
     pub fn enqueue_cloud_event(&self, event: CloudEvent, payload: Option<Vec<u8>>) -> Result<bool> {
+        let item = Self::cloud_event_item(event, payload)?;
+        let enqueued = self.try_push_queue(item);
+        if enqueued {
+            self.enqueued_total.fetch_add(1, Ordering::Relaxed);
+            self.wake_signal.wake();
+        } else {
+            self.dropped_full_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(enqueued)
+    }
+
+    /// Finish processing an outbox event before its owner advances the durable cursor.
+    pub fn process_outbox_event(&self, event: CloudEvent) -> Result<()> {
+        let mut item = Self::cloud_event_item(event, None)?;
+        let _guard = self.process_lock.lock();
+        match self.process_item_locked(&mut item) {
+            Ok(()) => {
+                self.processed_events_total.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    fn cloud_event_item(event: CloudEvent, payload: Option<Vec<u8>>) -> Result<QueuedAutoRagItem> {
         let dataset_hint = event
             .data
             .get("dataset_id")
@@ -30,19 +58,11 @@ impl AutoRagRuntime {
         if event.kind == AutoRagEventKind::Delete {
             event.payload = None;
         }
-        let item = QueuedAutoRagItem {
+        Ok(QueuedAutoRagItem {
             event,
             dataset_hint,
             pending: None,
-        };
-        let enqueued = self.try_push_queue(item);
-        if enqueued {
-            self.enqueued_total.fetch_add(1, Ordering::Relaxed);
-            self.wake_signal.wake();
-        } else {
-            self.dropped_full_total.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(enqueued)
+        })
     }
 
     fn try_push_queue(&self, item: QueuedAutoRagItem) -> bool {

@@ -1654,7 +1654,7 @@ fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<
         }],
     )?;
     f_applier.attach_coordinator(&next);
-    follower.router.replace_quorum_all(&next);
+    follower.router.replace_quorum_all(&next)?;
     follower.router.reconcile_routes()?;
     assert_eq!(
         follower.router.shard_for_dataset_healthy(retired)?.shard_id,

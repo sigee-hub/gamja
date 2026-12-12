@@ -14,6 +14,7 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
 
 mod function;
 mod kvstore;
+mod s3;
 mod sqs;
 
 /// Canonical `_gamja.auth.*` / `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
@@ -38,6 +39,7 @@ pub use kvstore::{
     KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,
     kvstore_data_spec, kvstore_platform_table_specs, kvstore_pubsub_spec,
 };
+pub use s3::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec};
 pub use sqs::{
     SQS_DLQ_TARGET_INDEX, SQS_MOVE_HANDLE_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX,
     SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs, sqs_queues_spec,

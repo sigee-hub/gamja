@@ -15,7 +15,13 @@ use gateway_kit::ShutdownSignal;
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, MicroStoreShard};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 const TABLE_NAME_CACHE_CAP: usize = 4096;
 
@@ -39,6 +45,8 @@ pub struct MicroStoreTableRouter {
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
     pub(super) schema_authority: Arc<dyn TableSchemaAuthority>,
+    pub(super) s3_notifications_hook: Arc<ArcSwapOption<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) s3_notifications_table_id: Arc<AtomicU64>,
 }
 
 impl MicroStoreTableRouter {
@@ -64,6 +72,43 @@ impl MicroStoreTableRouter {
             checking_startup_guards: false,
             table_ids: Arc::new(EmbeddedTableIdCatalog),
             schema_authority: Arc::new(EmbeddedTableIdCatalog),
+            s3_notifications_hook: Arc::new(ArcSwapOption::empty()),
+            s3_notifications_table_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Attach a callback invoked immediately whenever `_gamja.s3.notifications` is mutated.
+    pub fn attach_s3_notifications_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.s3_notifications_hook.store(Some(Arc::new(hook)));
+    }
+
+    fn maybe_notify_s3_notifications(&self, table_id: TableId) {
+        let Some(hook) = self.s3_notifications_hook.load_full() else {
+            return;
+        };
+        let cached = self.s3_notifications_table_id.load(Ordering::Acquire);
+        if cached == table_id.get() {
+            hook();
+            return;
+        }
+        if let Some(id) = self
+            .name_index
+            .get(contracts::table::platform_specs::S3_NOTIFICATIONS_TABLE)
+        {
+            self.s3_notifications_table_id
+                .store(id.get(), Ordering::Release);
+            if id == table_id {
+                hook();
+            }
+            return;
+        }
+        if let Ok(schema) = self.get_table_schema(table_id)
+            && schema.name == contracts::table::platform_specs::S3_NOTIFICATIONS_TABLE
+        {
+            self.s3_notifications_table_id
+                .store(table_id.get(), Ordering::Release);
+            self.name_index.insert(schema.name, table_id);
+            hook();
         }
     }
 
@@ -366,7 +411,9 @@ macro_rules! delegate_table_tid {
 
 impl TablePort for MicroStoreTableRouter {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.table_port_for_table(req.table_id)?.put_item(req)
+        let resp = self.table_port_for_table(req.table_id)?.put_item(req)?;
+        self.maybe_notify_s3_notifications(req.table_id);
+        Ok(resp)
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -374,11 +421,15 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.table_port_for_table(req.table_id)?.update_item(req)
+        let resp = self.table_port_for_table(req.table_id)?.update_item(req)?;
+        self.maybe_notify_s3_notifications(req.table_id);
+        Ok(resp)
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.table_port_for_table(req.table_id)?.delete_item(req)
+        let resp = self.table_port_for_table(req.table_id)?.delete_item(req)?;
+        self.maybe_notify_s3_notifications(req.table_id);
+        Ok(resp)
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {

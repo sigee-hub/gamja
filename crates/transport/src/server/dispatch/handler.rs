@@ -337,6 +337,10 @@ async fn dispatch_objects(
     let rbac::AuthorizedScope::Object { scope } = authorized else {
         return reject_pre_body(request.into_body(), reply_error(Error::Unauthorized)).await;
     };
+    let owner = match objects::publication_owner(&request) {
+        Ok(owner) => owner,
+        Err(error) => return reject_pre_body(request.into_body(), reply_error(error)).await,
+    };
     if matches!(route, ObjectRoute::Activation) {
         return objects::activation(request.body(), state.config.object_activation_digest);
     }
@@ -345,10 +349,10 @@ async fn dispatch_objects(
         Err(error) => return reject_pre_body(request.into_body(), reply_error(error)).await,
     };
     match route {
-        ObjectRoute::Call => objects::call(request, service, state).await,
+        ObjectRoute::Call => objects::call(request, service, state, owner).await,
         ObjectRoute::Read => objects::read(request, service, state).await,
-        ObjectRoute::Write => objects::write(request, service, state).await,
-        ObjectRoute::Clone => objects::clone_op(request, service, state).await,
+        ObjectRoute::Write => objects::write(request, service, state, owner).await,
+        ObjectRoute::Clone => objects::clone_op(request, service, state, owner).await,
         ObjectRoute::Activation => unreachable!(),
     }
 }

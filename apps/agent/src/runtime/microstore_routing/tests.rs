@@ -347,7 +347,7 @@ fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> R
             client: p_applier,
         }],
     )?;
-    follower.router.replace_quorum_all(&next);
+    follower.router.replace_quorum_all(&next)?;
     let b = seed_index(f_view.engine(), table_b, "cold-index-b")?;
     assert!(b.segment_bytes > 0);
     assert_eq!(gauge(), b.segment_bytes, "only B survives promotion");

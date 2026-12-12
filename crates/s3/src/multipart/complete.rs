@@ -67,7 +67,10 @@ pub(crate) async fn complete(
             let _lock = lock;
             let _web_memory = web_memory;
             let _request_lease = request_lease;
-            complete_blocking(&state, ctx)
+            contracts::s3_events::with_publication_kind(
+                Some(contracts::s3_events::ObjectCreatedKind::CompleteMultipartUpload),
+                || complete_blocking(&state, ctx),
+            )
         })
         .await?;
     Ok(complete_output(response.0, response.1, etag, &checksums))

@@ -1,5 +1,6 @@
 //! In-process HTTP request middleware and zero-lock per-request scope propagation.
 
+use contracts::s3_events::S3EventOwner;
 use std::{any::Any, cell::RefCell, future::Future, sync::Arc};
 
 /// Opaque per-request scope carried across async handlers and `storage_task` blocking workers.
@@ -8,6 +9,7 @@ pub type RequestScope = Arc<dyn Any + Send + Sync>;
 struct AsyncRequestContext {
     scope: Option<RequestScope>,
     principal: RefCell<Option<String>>,
+    publication_owner: RefCell<S3EventOwner>,
 }
 
 tokio::task_local! {
@@ -196,10 +198,17 @@ pub fn with_request_scope_sync<R>(scope: Option<RequestScope>, f: impl FnOnce() 
     f()
 }
 
-pub(crate) fn set_request_principal(principal: &str) {
+pub(crate) fn bind_request_identity(principal: &str, owner: S3EventOwner) {
     let _ = ASYNC_CONTEXT.try_with(|ctx| {
         *ctx.principal.borrow_mut() = Some(principal.to_owned());
+        *ctx.publication_owner.borrow_mut() = owner;
     });
+}
+
+pub(super) fn capture_publication_owner() -> S3EventOwner {
+    ASYNC_CONTEXT
+        .try_with(|ctx| ctx.publication_owner.borrow().clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn capture_request_principal() -> Option<String> {
@@ -224,6 +233,7 @@ pub async fn with_request_scope_async<F: Future>(scope: Option<RequestScope>, f:
             AsyncRequestContext {
                 scope,
                 principal: RefCell::new(None),
+                publication_owner: RefCell::new(S3EventOwner::Unverified),
             },
             f,
         )

@@ -27,9 +27,15 @@ pub struct CachedEffectiveSet {
     pub set: Arc<EffectiveSet>,
 }
 
+#[derive(Clone)]
+pub(super) struct CachedAuthorization {
+    pub set: Arc<EffectiveSet>,
+    pub owner: Option<contracts::s3_events::S3EventOwner>,
+}
+
 /// Bounded byte-budgeted cache of compiled IAM policies and role [`EffectiveSet`]s.
 pub struct EffectiveSetCache {
-    effective: ShardedWeightedClockCache<EffectiveCacheKey, CachedEffectiveSet>,
+    effective: ShardedWeightedClockCache<EffectiveCacheKey, CachedAuthorization>,
     policies: ShardedWeightedClockCache<[u8; 32], Arc<CompiledPolicy>>,
 }
 
@@ -54,22 +60,38 @@ impl EffectiveSetCache {
     }
 
     pub fn get_effective(&self, key: &EffectiveCacheKey) -> Option<CachedEffectiveSet> {
-        self.effective.get(key)
+        self.authorization(key)
+            .map(|entry| CachedEffectiveSet { set: entry.set })
     }
 
     pub fn insert_effective(&self, key: EffectiveCacheKey, set: Arc<EffectiveSet>) {
+        self.insert_authorization(key, CachedAuthorization { set, owner: None });
+    }
+
+    pub(super) fn authorization(&self, key: &EffectiveCacheKey) -> Option<CachedAuthorization> {
+        self.effective.get(key)
+    }
+
+    pub(super) fn insert_authorization(&self, key: EffectiveCacheKey, entry: CachedAuthorization) {
         let key_heap_bytes = key
             .principal_or_role_id
             .capacity()
             .saturating_add(key.resource_bucket.as_ref().map_or(0, String::capacity));
         // CLOCK owns a key in both its slot and lookup map.
-        let weight = set
+        let owner_heap_bytes = match &entry.owner {
+            Some(contracts::s3_events::S3EventOwner::Verified {
+                namespace,
+                bucket_generation,
+            }) => namespace.capacity() + bucket_generation.capacity(),
+            Some(contracts::s3_events::S3EventOwner::Unverified) | None => 0,
+        };
+        let weight = entry
+            .set
             .estimated_retained_bytes()
             .saturating_add(key_heap_bytes.saturating_mul(2))
+            .saturating_add(owner_heap_bytes)
             .saturating_add(CACHE_ENTRY_OVERHEAD_BYTES);
-        let _ = self
-            .effective
-            .insert(key, CachedEffectiveSet { set }, weight);
+        let _ = self.effective.insert(key, entry, weight);
     }
 
     pub fn compile_cached(&self, json: &str, kind: PolicyKind) -> Result<Arc<CompiledPolicy>> {

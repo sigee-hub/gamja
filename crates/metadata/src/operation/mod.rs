@@ -159,6 +159,17 @@ impl MetadataStore {
             else {
                 unreachable!("KeepPending returns precondition rejections directly as Err");
             };
+            let _s3_event_guard = if committed.mutation != ObjectMutation::Replayed {
+                self.stage_s3_created_event_in(
+                    &transaction,
+                    &committed.object,
+                    metadata,
+                    contracts::s3_events::publication_kind()
+                        .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put),
+                )?
+            } else {
+                None
+            };
             if transaction.commit_checked()? {
                 return Ok(committed);
             }

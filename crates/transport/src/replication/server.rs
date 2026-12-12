@@ -41,6 +41,14 @@ pub(crate) async fn handle(
             Ok(quorum) => request_vote(request, quorum, state).await,
             Err(err) => reply_error(err),
         },
+        ReplicationRoute::Supersede => match require_quorum(state) {
+            Ok(quorum) => supersede_descriptors(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::Stamp => match require_quorum(state) {
+            Ok(quorum) => stamp_descriptor_format(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
     }
 }
 
@@ -114,6 +122,46 @@ async fn request_vote(
         d.finish()?;
         let reply = quorum.request_vote(req)?;
         repl_wire::encode_vote_reply(reply)
+    })
+    .await
+}
+
+async fn supersede_descriptors(
+    request: RpcRequest,
+    quorum: Arc<dyn QuorumReplica>,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+        let (cmd, mut d) = Decoder::request(bytes)?;
+        if cmd != repl_wire::CMD_SUPERSEDE_DESCRIPTORS {
+            return Err(Error::InvalidArgument(
+                "invalid SupersedeDescriptors command".into(),
+            ));
+        }
+        let req = repl_wire::decode_supersede_request(&mut d)?;
+        d.finish()?;
+        let reply = quorum.supersede_descriptors(&req)?;
+        repl_wire::encode_supersede_reply(&reply)
+    })
+    .await
+}
+
+async fn stamp_descriptor_format(
+    request: RpcRequest,
+    quorum: Arc<dyn QuorumReplica>,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+        let (cmd, mut d) = Decoder::request(bytes)?;
+        if cmd != repl_wire::CMD_STAMP_DESCRIPTOR_FORMAT {
+            return Err(Error::InvalidArgument(
+                "invalid StampDescriptorFormat command".into(),
+            ));
+        }
+        let req = repl_wire::decode_stamp_request(&mut d)?;
+        d.finish()?;
+        let reply = quorum.stamp_descriptor_format(req)?;
+        repl_wire::encode_stamp_reply(reply)
     })
     .await
 }

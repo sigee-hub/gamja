@@ -135,3 +135,205 @@ async fn async_destination_reaches_gw_sqs_over_cluster_mtls_as_gateway_function(
         "{roles:?}"
     );
 }
+
+#[tokio::test]
+async fn s3_event_route_requires_agent_peer_and_verified_owner() {
+    use contracts::s3_events::{FUNCTION_S3_EVENT_INVOKE_PATH, FunctionS3EventInvocation};
+    use gateway_kit::http::test_support::h2_send;
+
+    let fixture = Fixture::start_clustered().await;
+    let pki = fixture.cluster.as_ref().unwrap();
+    let addr = fixture.addr();
+    let send = |role, path: &str, source_account: Option<&str>| {
+        let client = pki.slot(role, "s3-event-test");
+        let request = http::Request::post(format!("https://localhost:{}{path}", addr.port()))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                serde_json::to_vec(&FunctionS3EventInvocation {
+                    function_arn: "arn:aws:lambda:us-east-1:root:function:s3-peer-target".into(),
+                    bucket: "allowed-bucket".into(),
+                    source_account: source_account.map(str::to_owned),
+                    payload_json: "{}".into(),
+                })
+                .unwrap(),
+            )))
+            .unwrap();
+        async move { h2_send(&client, addr, request).await }
+    };
+    assert_eq!(
+        send(
+            PeerRole::GatewayS3,
+            FUNCTION_S3_EVENT_INVOKE_PATH,
+            Some("root")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        send(
+            PeerRole::Agent,
+            "/2015-03-31/functions/s3-peer-target/invocations",
+            Some("root")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    let missing_owner = send(PeerRole::Agent, FUNCTION_S3_EVENT_INVOKE_PATH, None).await;
+    assert_eq!(missing_owner.status(), StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(missing_owner.body()).contains("OwnerUnverified"));
+
+    assert_status(
+        &fixture
+            .create(
+                "s3-peer-target",
+                ROLE,
+                3,
+                &[("index.js", "exports.handler = () => true;")],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(
+        &fixture
+            .request(
+                Method::POST,
+                &format!("{FUNCTIONS}/s3-peer-target/policy"),
+                Some(json!({
+                    "StatementId": "allow-s3-peer",
+                    "Action": "lambda:InvokeFunction",
+                    "Principal": "s3.amazonaws.com",
+                    "SourceArn": "arn:aws:s3:::allowed-bucket",
+                    "SourceAccount": "root"
+                })),
+                &[],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(
+        send(
+            PeerRole::Agent,
+            FUNCTION_S3_EVENT_INVOKE_PATH,
+            Some("different-account")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        send(PeerRole::Agent, FUNCTION_S3_EVENT_INVOKE_PATH, Some("root"))
+            .await
+            .status(),
+        StatusCode::ACCEPTED,
+    );
+}
+
+#[tokio::test]
+async fn verified_agent_s3_events_require_authority_and_never_write_sessions() {
+    use contracts::table::{PlatformTableClient, platform_specs::auth_sessions_spec};
+    use gamja_agent::runtime::s3_events::{
+        FunctionEventInvoker, FunctionInvocation, HttpFunctionEventInvoker,
+    };
+    use gamja_gw_function::{
+        FunctionGatewayConfig,
+        gateway::{FunctionGatewayApp, serve_http},
+    };
+    use gateway_kit::sigv4::GatewaySigV4Authorizer;
+    use std::net::Ipv4Addr;
+
+    let mut fixture = Fixture::start_clustered().await;
+    fixture
+        .take_workers()
+        .unwrap()
+        .shutdown(Duration::from_secs(2))
+        .await;
+    let pki = fixture.cluster.as_ref().unwrap();
+    let name = "s3-authority-test";
+    assert_status(
+        &fixture
+            .create(
+                name,
+                ROLE,
+                3,
+                &[("index.js", "exports.handler = () => true;")],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(
+        &fixture
+            .request(
+                Method::POST,
+                &format!("{FUNCTIONS}/{name}/policy"),
+                Some(json!({
+                    "StatementId": "allow-s3-bucket",
+                    "Action": "lambda:InvokeFunction",
+                    "Principal": "s3.amazonaws.com",
+                    "SourceArn": "arn:aws:s3:::allowed-bucket",
+                    "SourceAccount": "root"
+                })),
+                &[],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    let sessions = PlatformTableClient::from_unified(fixture.table().clone())
+        .resolve_readonly(&auth_sessions_spec().name)
+        .unwrap()
+        .unwrap();
+    let session_writes = || fixture.table().row_write_count(sessions);
+    let before = session_writes();
+    assert!(before > 0, "fixture login must register a session write");
+
+    let no_authority_app = FunctionGatewayApp::new(
+        fixture.service.clone(),
+        GatewaySigV4Authorizer::new("us-east-1", &["lambda"], 300, None),
+        &FunctionGatewayConfig::default(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let no_authority_addr = listener.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(serve_http(
+        listener,
+        Some(pki.slot(PeerRole::GatewayFunction, "no-authority")),
+        no_authority_app,
+        4,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        stopping,
+    ));
+
+    let invoke = |addr: std::net::SocketAddr| {
+        let invoker = HttpFunctionEventInvoker::new(
+            &format!("https://localhost:{}", addr.port()),
+            Some(pki.slot(PeerRole::Agent, "s3-event-agent")),
+        )
+        .unwrap();
+        invoker.attach_tokio_handle(tokio::runtime::Handle::current());
+        tokio::task::spawn_blocking(move || {
+            invoker.invoke(FunctionInvocation {
+                function_arn: format!("arn:aws:lambda:us-east-1:root:function:{name}"),
+                bucket: "allowed-bucket".into(),
+                source_account: Some("root".into()),
+                payload_json: r#"{"Records":[]}"#.into(),
+            })
+        })
+    };
+
+    let denied = invoke(no_authority_addr).await.unwrap().unwrap_err();
+    assert!(denied.to_string().contains("HTTP 403"), "{denied}");
+    assert!(fixture.async_queue.poll(1, 0, 30).await.unwrap().is_empty());
+    assert_eq!(session_writes(), before);
+    stop.send_replace(true);
+    task.await.unwrap().unwrap();
+
+    invoke(fixture.addr()).await.unwrap().unwrap();
+    let deliveries = fixture.async_queue.poll(2, 0, 30).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(session_writes(), before);
+}

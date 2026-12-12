@@ -152,6 +152,22 @@ impl QuorumReplica for MultiShardQuorumReplica {
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
         self.applier_for(request.group)?.fetch_log(request)
     }
+
+    fn supersede_descriptors(
+        &self,
+        request: &contracts::replication::SupersedeDescriptorsRequest,
+    ) -> Result<contracts::replication::SupersedeDescriptorsReply> {
+        self.applier_for(request.group)?
+            .supersede_descriptors(request)
+    }
+
+    fn stamp_descriptor_format(
+        &self,
+        request: contracts::replication::StampDescriptorFormatRequest,
+    ) -> Result<contracts::replication::StampDescriptorFormatReply> {
+        self.applier_for(request.group)?
+            .stamp_descriptor_format(request)
+    }
 }
 
 #[cfg(test)]

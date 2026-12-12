@@ -13,6 +13,7 @@ mod step_down;
 mod worker;
 
 pub use coordinator::QuorumCoordinator;
+pub use dispatch::StampQuorumOutcome;
 pub use state::BatchGuard;
 
 use contracts::replication::{

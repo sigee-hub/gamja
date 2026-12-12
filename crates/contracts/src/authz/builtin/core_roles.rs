@@ -37,6 +37,12 @@ pub(super) const AGENT_POLICY_JSON: &str = r#"{
       ]
     },
     {
+      "Sid": "AgentS3EventInvoke",
+      "Effect": "Allow",
+      "Action": "peer:RpcInvoke",
+      "Resource": "arn:gamja:rpc:::/v1/internal/function/s3-event/invoke"
+    },
+    {
       "Sid": "AgentTableCompact",
       "Effect": "Allow",
       "Action": "peer:CompactVectors",

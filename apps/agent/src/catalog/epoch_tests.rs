@@ -194,7 +194,7 @@ impl Pair {
         let coord = self
             .applier
             .assume_leadership(QuorumConfig::new(GROUP, FOLLOWER, term), Vec::new())?;
-        let _ = self.follower_owner.runtime().replace_quorum(coord);
+        let _ = self.follower_owner.runtime().replace_quorum(coord)?;
         assert!(!self.follower_owner.runtime().is_follower());
         Ok(Dispatch::start(self.follower_owner.runtime()))
     }

@@ -47,6 +47,10 @@ pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontain
 
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
+/// Reserved `volume::Store` keyspace prefix for durable commit-time S3 object-event outbox entries.
+pub const S3_EVENT_KEY_PREFIX: &[u8] = b"\x82s3evt/";
+/// Reserved `volume::Store` keyspace prefix for per-subscriber S3 object-event outbox cursors.
+pub const S3_EVENT_CURSOR_PREFIX: &[u8] = b"\x82s3evt_cursor/";
 /// Reserved `volume::Store` keyspace prefix for block volume metadata and sectors.
 pub const BLOCK_KEY_PREFIX: &[u8] = b"\x82pool/block/v1/";
 /// Exact byte length of a replicated block sector key (`PREFIX + shard(4) + volume(16) + sector(8)`).
@@ -78,6 +82,8 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
         || crate::ops::is_replicated_ops_key(key)
         || key.starts_with(WORM_KEY_PREFIX)
+        || key.starts_with(S3_EVENT_KEY_PREFIX)
+        || key.starts_with(S3_EVENT_CURSOR_PREFIX)
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
         || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
             && key.len() == PENDING_SHARD_DELETE_KEY_BYTES)

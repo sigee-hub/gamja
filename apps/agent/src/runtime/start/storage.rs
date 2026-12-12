@@ -244,7 +244,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .iter()
             .map(|s| (s.owner.as_ref(), config.network.max_blocking_workers))
             .collect();
-        ApprovalWorkers::start(&worker_specs)?
+        ApprovalWorkers::start_deferred_checkpoints(&worker_specs)?
     };
     let root_files = open_root_files(config, microstore_router.primary_owner().as_ref())?;
 

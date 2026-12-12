@@ -177,7 +177,7 @@ impl ControllerClient {
     /// so SSE subscribers and registered tenant/admin webhooks fire end-to-end.
     pub fn ingest_outbox_event(&self, event: &CloudEvent) -> Result<OutboxEventRecord> {
         event.validate()?;
-        self.post_json("/v1/ctrl/events/ingest", event, None)
+        self.post_json(contracts::events::OUTBOX_INGEST_PATH, event, None)
     }
 
     pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {

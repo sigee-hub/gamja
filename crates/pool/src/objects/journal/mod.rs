@@ -1,6 +1,7 @@
 //! Native S3 publication and bounded recovery projection.
 pub mod approval;
-mod entry;
+pub(crate) mod entry;
+pub mod migration;
 
 use model::Result;
 

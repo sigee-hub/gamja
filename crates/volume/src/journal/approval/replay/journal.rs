@@ -10,6 +10,7 @@ use super::{
 use crate::journal::{
     BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard,
     format::{CHECKPOINT_KEY_BYTES, CURSOR_VALUE_BYTES, Cursor},
+    override_slot::override_delete_cost,
     trim::head_delete_cost,
 };
 use crate::{
@@ -226,6 +227,11 @@ impl ApprovalJournal {
             self.lanes[0].pending_heads_through(&tx, visible[0])?,
             self.lanes[1].pending_heads_through(&tx, visible[1])?,
         ];
+        let mut pending_overrides = [
+            self.lanes[0].pending_overrides_through(&tx, visible[0])?,
+            self.lanes[1].pending_overrides_through(&tx, visible[1])?,
+        ];
+        let mut retired_overrides: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
         let mut writer = Some(tx);
         let (count, last_order, last_term, ends) =
             merge(&mut streams, maximum, |payload, record, decision| {
@@ -235,7 +241,12 @@ impl ApprovalJournal {
                     .iter()
                     .take_while(|head| head.retire_at <= seq)
                     .count();
-                let retire_cost = head_delete_cost(retire_count);
+                let override_count = pending_overrides[lane]
+                    .iter()
+                    .take_while(|ov| ov.sequence <= seq)
+                    .count();
+                let retire_cost =
+                    head_delete_cost(retire_count) + override_delete_cost(override_count);
                 let mut tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
@@ -257,6 +268,13 @@ impl ApprovalJournal {
                             Error::Corruption("missing planned batch-head override".into())
                         })?;
                         tx.delete(&head.key)?;
+                    }
+                    for _ in 0..override_count {
+                        let ov = pending_overrides[lane].pop_front().ok_or_else(|| {
+                            Error::Corruption("missing planned slot override".into())
+                        })?;
+                        tx.delete(&ov.key)?;
+                        retired_overrides[lane].push(ov.sequence);
                     }
                 }
                 writer = Some(tx);
@@ -309,7 +327,8 @@ impl ApprovalJournal {
                     .into(),
             ));
         }
-        for (shard, end) in self.lanes.iter().zip(ends) {
+        for ((shard, end), retired) in self.lanes.iter().zip(ends).zip(&retired_overrides) {
+            shard.clear_override_bits(retired);
             match shard.state() {
                 Ok(mut state) => state.checkpointed = end,
                 Err(error) => {

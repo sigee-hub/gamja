@@ -23,10 +23,68 @@ impl MicroStoreRouter {
             })?;
             shard.owner.runtime().apply_routed_entry(entry)
         });
-        self.primary_shard()
-            .owner
-            .runtime()
-            .set_shard_project_hook(hook);
+        let weak_sup = Arc::downgrade(self);
+        let supersede_hook: crate::approval::ShardSupersedeHook =
+            Arc::new(move |shard_id, commands| {
+                let router = weak_sup.upgrade().ok_or_else(|| {
+                    Error::OutcomeUnknown(
+                        "MicroStoreRouter closed during descriptor supersede".into(),
+                    )
+                })?;
+                let shard = router.shard_by_id(shard_id).ok_or_else(|| {
+                    Error::Conflict(
+                        format!(
+                            "routed SupersedeDescriptor targets unknown MicroStoreShard {shard_id}"
+                        )
+                        .into(),
+                    )
+                })?;
+                shard
+                    .owner
+                    .runtime()
+                    .apply_supersede_descriptors_routed(commands)
+            });
+        let weak_stamp = Arc::downgrade(self);
+        let stamp_hook: crate::approval::ShardStampHook = Arc::new(move |shard_id| {
+            let router = weak_stamp.upgrade().ok_or_else(|| {
+                Error::OutcomeUnknown("MicroStoreRouter closed during descriptor stamp".into())
+            })?;
+            let shard = router.shard_by_id(shard_id).ok_or_else(|| {
+                Error::Conflict(
+                    format!(
+                        "routed StampDescriptorFormat targets unknown MicroStoreShard {shard_id}"
+                    )
+                    .into(),
+                )
+            })?;
+            shard
+                .owner
+                .runtime()
+                .apply_descriptor_format_stamp_routed(shard_id)
+        });
+        let primary = self.primary_shard();
+        let primary_rt = primary.owner.runtime();
+        primary_rt.set_shard_project_hook(hook);
+        primary_rt.set_shard_supersede_hooks(supersede_hook, stamp_hook);
+    }
+
+    /// Refresh the attached S3 object-event subscriber snapshot before exposing a promoted Primary.
+    pub fn refresh_s3_event_subscribers(&self) -> Result<()> {
+        if let Some(lookup) = self.s3_event_subscribers.get() {
+            lookup.refresh()?;
+        }
+        Ok(())
+    }
+
+    /// Run stateless v1 -> v2 S3 approval descriptor migration on every writable shard (`0..K-1`).
+    pub fn migrate_s3_descriptors_all(&self) -> Result<()> {
+        for shard in &self.topology.load().shards {
+            let rt = shard.owner.runtime();
+            if !rt.is_follower() {
+                let _ = rt.migrate_s3_descriptors()?;
+            }
+        }
+        Ok(())
     }
 
     /// Project any committed unprojected local tail on secondary shards (`shard_id > 0`) after
@@ -64,15 +122,15 @@ impl MicroStoreRouter {
     pub fn replace_quorum_all(
         &self,
         coord: &Arc<replication::QuorumCoordinator>,
-    ) -> Option<Arc<replication::QuorumCoordinator>> {
+    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
         let mut prev_primary = None;
         for shard in &self.topology.load().shards {
-            let old = shard.owner.runtime().replace_quorum(Arc::clone(coord));
+            let old = shard.owner.runtime().replace_quorum(Arc::clone(coord))?;
             if shard.shard_id == 0 {
                 prev_primary = old;
             }
         }
-        prev_primary
+        Ok(prev_primary)
     }
 
     /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning every previously attached

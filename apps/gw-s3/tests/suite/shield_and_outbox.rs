@@ -1,24 +1,11 @@
 use super::*;
-use crate::outbox::{CompositeOutboxSink, EVENT_OBJECT_DELETE, EVENT_OBJECT_PUT, OutboxSink};
-use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent},
-    events::data_plane_events,
-    security_shield::QuarantinedPrincipal,
-};
-use std::time::Instant;
-
-async fn wait_delivered(h: &Harness, n: u64) {
-    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
-    while h.gw.outbox_stats().delivered_total < n && tokio::time::Instant::now() < dl {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
+use contracts::security_shield::QuarantinedPrincipal;
+use std::path::Path;
 
 #[tokio::test]
-async fn s3_gateway_emits_outbox_cloudevents_propagates_principal_and_never_blocks_on_slow_sink()
--> Result<()> {
+async fn s3_gateway_propagates_principal_without_in_memory_outbox_emission() -> Result<()> {
     let h = Harness::start(&["demo"], Duration::ZERO, |_| {}).await?;
-    let body = b"# Gamja Auto-RAG Guide\n\nZero-ms S3 outbox event emission.";
+    let body = b"# Gamja Durable S3 Event Outbox\n\nZero in-memory gw-s3 emitters.";
     assert_eq!(
         h.call(
             "PUT",
@@ -77,51 +64,6 @@ async fn s3_gateway_emits_outbox_cloudevents_propagates_principal_and_never_bloc
     );
     assert_eq!(h.del_status("/demo/docs/guide.md").await, 204);
 
-    wait_delivered(&h, 4).await;
-    let events = h.outbox.events();
-    let got: Vec<_> = events
-        .iter()
-        .map(|e| {
-            let p = AutoRagObjectEvent::from_cloud_event(e, None).unwrap();
-            (e.event_type.as_str(), p.kind, p.bucket, p.object_key)
-        })
-        .collect();
-    assert_eq!(
-        (EVENT_OBJECT_PUT, EVENT_OBJECT_DELETE),
-        (
-            data_plane_events::OBJECT_CREATED,
-            data_plane_events::OBJECT_DELETED
-        )
-    );
-    assert_eq!(
-        got,
-        vec![
-            (
-                EVENT_OBJECT_PUT,
-                AutoRagEventKind::Put,
-                "demo".into(),
-                "docs/guide.md".into()
-            ),
-            (
-                EVENT_OBJECT_PUT,
-                AutoRagEventKind::Put,
-                "demo".into(),
-                "docs/copy.md".into()
-            ),
-            (
-                EVENT_OBJECT_PUT,
-                AutoRagEventKind::Put,
-                "demo".into(),
-                "docs/multi.md".into()
-            ),
-            (
-                EVENT_OBJECT_DELETE,
-                AutoRagEventKind::Delete,
-                "demo".into(),
-                "docs/guide.md".into()
-            ),
-        ]
-    );
     // Verified caller principal must propagate via x-gamja-principal over mTLS :7000 on every write/delete.
     let seen_principals = h.objects.recorded();
     assert!(seen_principals.len() >= 4);
@@ -132,29 +74,18 @@ async fn s3_gateway_emits_outbox_cloudevents_propagates_principal_and_never_bloc
         "expected every :7000 object op to carry verified principal {}, got {seen_principals:?}",
         h.principal
     );
-    let st = h.gw.outbox_stats();
-    assert_eq!(
-        (st.enqueued_total, st.delivered_total, st.dropped_full_total),
-        (4, 4, 0)
+    // Hard-cut #1472: gw-s3 must NEVER emit in-memory Auto-RAG RPC events on the request path;
+    // gamja-agent owns durable commit-time outbox emission and delivery.
+    assert!(
+        h.outbox.events().is_empty(),
+        "gw-s3 must not emit in-memory outbox events: {:?}",
+        h.outbox.events()
     );
-    h.shutdown().await?;
-
-    let h = Harness::start(&["demo"], Duration::from_millis(400), |_| {}).await?;
-    let t0 = Instant::now();
-    for i in 0..5 {
-        h.put_ok(
-            &format!("/demo/docs/item-{i}.txt"),
-            format!("fast {i}").as_bytes(),
-        )
-        .await;
-    }
-    assert!(t0.elapsed() < Duration::from_millis(350) && h.gw.outbox_stats().enqueued_total == 5);
     h.shutdown().await
 }
 
 #[tokio::test]
-async fn gateway_quarantine_sync_blocks_writes_403_and_composite_outbox_fans_out() -> Result<()> {
-    // 1. Quarantine sync blocks writes with 403 and unquarantine restores 200.
+async fn gateway_quarantine_sync_blocks_writes_403() -> Result<()> {
     let h = Harness::start(&["demo"], Duration::ZERO, |_| {}).await?;
     h.put_ok("/demo/docs/pre.txt", b"allowed").await;
 
@@ -178,32 +109,45 @@ async fn gateway_quarantine_sync_blocks_writes_403_and_composite_outbox_fans_out
         h.gw.unquarantine_principal(&h.principal).is_some()
             && h.put_status("/demo/docs/restored.txt", b"ok").await == 200
     );
-    h.shutdown().await?;
+    h.shutdown().await
+}
 
-    // 2. CompositeOutboxSink fans out canonical `object.created` to multiple sinks independently.
-    #[derive(Default)]
-    struct RecordingSink(Mutex<Vec<String>>);
-    #[async_trait::async_trait]
-    impl OutboxSink for RecordingSink {
-        async fn emit(&self, event: &CloudEvent) -> Result<()> {
-            self.0.lock().unwrap().push(event.event_type.clone());
-            Ok(())
+/// Hard-cut regression guard (#1472): verify all in-memory `gw-s3` event emitters and
+/// function-dispatch queues are physically deleted and cannot be reintroduced.
+#[test]
+fn hard_cut_zero_in_memory_gw_s3_emitters() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !manifest_dir.join("src/outbox.rs").exists(),
+        "legacy src/outbox.rs must remain deleted (#1472)"
+    );
+    assert!(
+        !manifest_dir.join("src/outbox_service.rs").exists(),
+        "legacy src/outbox_service.rs must remain deleted (#1472)"
+    );
+    let banned = [
+        "S3OutboxEmitter",
+        "AutoRagRpcOutboxSink",
+        "ControllerOutboxSink",
+        "CompositeOutboxSink",
+        "OutboxObjectService",
+        "QueuedEvent",
+        "DEFAULT_QUEUE_CAPACITY",
+        "dispatch_s3_event",
+    ];
+    let src_dir = manifest_dir.join("src");
+    for entry in std::fs::read_dir(&src_dir).expect("read apps/gw-s3/src") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read rs file");
+        for symbol in banned {
+            assert!(
+                !text.contains(symbol),
+                "banned legacy in-memory emitter symbol `{symbol}` found in {}",
+                path.display()
+            );
         }
     }
-    let s1 = Arc::new(RecordingSink::default());
-    let s2 = Arc::new(RecordingSink::default());
-    let composite = CompositeOutboxSink::new(vec![s1.clone(), s2.clone()]);
-    let evt = CloudEvent::new(
-        "evt-composite-1",
-        "gamja/gw-s3",
-        data_plane_events::OBJECT_CREATED,
-        1_700_000_300,
-        "demo/doc.txt",
-        contracts::events::EventSeverity::Info,
-        serde_json::json!({"bucket": "demo", "key": "doc.txt"}),
-    );
-    composite.emit(&evt).await?;
-    assert_eq!(s1.0.lock().unwrap().as_slice(), &["object.created"]);
-    assert_eq!(s2.0.lock().unwrap().as_slice(), &["object.created"]);
-    Ok(())
 }

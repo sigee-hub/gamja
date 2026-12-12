@@ -7,6 +7,15 @@ pub mod client;
 pub mod control;
 pub mod ext_rpc;
 pub mod http_client;
+
+/// Authorize the S3-event route using the existing peer RPC grant evaluator.
+pub fn authorize_function_s3_event(peer: Option<&pki::PeerPrincipal>) -> model::Result<()> {
+    let caller = peer.ok_or(model::Error::Unauthorized)?;
+    server::rbac::authorize_peer_rpc_invoke(
+        caller,
+        contracts::s3_events::FUNCTION_S3_EVENT_INVOKE_PATH,
+    )
+}
 pub mod http_server;
 pub mod id_vault_rpc;
 pub mod metrics;

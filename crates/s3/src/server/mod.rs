@@ -39,12 +39,23 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
 pub(crate) use http::ClientTransportMeta;
 pub(crate) use middleware::{
-    capture_request_principal, capture_request_scope, set_request_principal,
+    bind_request_identity, capture_request_principal, capture_request_scope,
     with_request_principal_sync,
 };
 pub(crate) use request::{hold as hold_request, trace as request_trace};
 pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};
+
+tokio::task_local! {
+    static PUBLICATION_KIND: contracts::s3_events::ObjectCreatedKind;
+}
+
+pub(super) async fn with_publication_kind<F: std::future::Future>(
+    kind: contracts::s3_events::ObjectCreatedKind,
+    work: F,
+) -> F::Output {
+    PUBLICATION_KIND.scope(kind, work).await
+}
 
 pub(crate) fn storage_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
@@ -54,6 +65,9 @@ pub(crate) fn storage_task<T: Send + 'static>(
     let trace = request.as_ref().and_then(|io| io.trace.clone());
     let scope = middleware::capture_request_scope();
     let principal = middleware::capture_request_principal();
+    let kind = contracts::s3_events::publication_kind()
+        .or_else(|| PUBLICATION_KIND.try_with(|kind| *kind).ok());
+    let owner = middleware::capture_publication_owner();
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);
@@ -64,13 +78,17 @@ pub(crate) fn storage_task<T: Send + 'static>(
         let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
         let result = middleware::with_request_scope_sync(scope, || {
             middleware::with_request_principal_sync(principal.as_deref(), || {
-                with_trace(trace.clone(), || {
-                    model::io::with_class(Class::S3, || {
-                        if let Some(upload) = upload {
-                            upload.with_sync(work)
-                        } else {
-                            work()
-                        }
+                contracts::s3_events::with_publication_owner(owner, || {
+                    contracts::s3_events::with_publication_kind(kind, || {
+                        with_trace(trace.clone(), || {
+                            model::io::with_class(Class::S3, || {
+                                if let Some(upload) = upload {
+                                    upload.with_sync(work)
+                                } else {
+                                    work()
+                                }
+                            })
+                        })
                     })
                 })
             })

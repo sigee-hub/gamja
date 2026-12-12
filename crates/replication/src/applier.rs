@@ -8,9 +8,9 @@ use super::{
 use contracts::agent::PromoteTermRequest;
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
-    MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
-    ReplicaId, ReplicateReply, ReplicatedBatch, encode_shard_route,
+    AuthorityTerm, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
+    QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
+    ReplicatedBatch, encode_shard_route,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -507,18 +507,15 @@ impl ReplicaApplier {
             durable_order: matched_through,
         })
     }
-}
-
-impl QuorumReplica for ReplicaApplier {
-    fn replica_id(&self) -> ReplicaId {
-        self.replica
+    pub(crate) fn apply_batch_rpc(
+        &self,
+        batch: &ReplicatedBatch,
+        authority_term: Option<AuthorityTerm>,
+    ) -> Result<ReplicateReply> {
+        self.apply_batch(batch, authority_term)
     }
 
-    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-        self.apply_batch(batch, None)
-    }
-
-    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+    pub(crate) fn read_fence_rpc(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
         request.validate()?;
         if request.group != self.group {
             return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
@@ -538,7 +535,6 @@ impl QuorumReplica for ReplicaApplier {
             meta = self.state.advance_term(request.term)?;
             self.notify_step_down(request.term);
         }
-        // The fence doubles as the leader's commit notification (its read index is committed).
         if let Some(through) = leader_match.through(meta.current_term, request.read_order) {
             self.log.commit_through(through)?;
         }
@@ -550,7 +546,7 @@ impl QuorumReplica for ReplicaApplier {
         })
     }
 
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+    pub(crate) fn request_vote_rpc(&self, request: VoteRequest) -> Result<VoteReply> {
         request.validate()?;
         if request.group != self.group {
             return Err(Error::InvalidArgument("vote request group mismatch".into()));
@@ -568,35 +564,24 @@ impl QuorumReplica for ReplicaApplier {
         })
     }
 
-    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
-        request.validate()?;
-        if request.group != self.group {
-            return Err(Error::InvalidArgument("FetchLog group mismatch".into()));
-        }
-        let meta = self
+    pub(crate) fn with_term_checked<R>(
+        &self,
+        term: AuthorityTerm,
+        on_stale: impl FnOnce(AuthorityTerm) -> Result<R>,
+        on_ready: impl FnOnce(AuthorityTerm, &dyn ApprovalApplyPort) -> Result<R>,
+    ) -> Result<R> {
+        let _guard = self.apply_lock.lock();
+        let mut meta = self
             .state
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-        if request.min_term > meta.current_term {
-            return Err(Error::Conflict(
-                format!(
-                    "FetchLog min_term {} exceeds local current_term {}",
-                    request.min_term, meta.current_term
-                )
-                .into(),
-            ));
+        if term < meta.current_term {
+            return on_stale(meta.current_term);
         }
-        let slice = self.log.read(
-            request.after_order,
-            request.max_entries as usize,
-            request.max_bytes as usize,
-        )?;
-        Ok(FetchLogReply {
-            term: meta.current_term,
-            leader_commit: self.committed_order(),
-            earliest_retained_order: slice.earliest_retained_order,
-            batches: slice.batches,
-            has_more: slice.has_more,
-        })
+        if term > meta.current_term {
+            meta = self.state.advance_term(term)?;
+            self.notify_step_down(term);
+        }
+        on_ready(meta.current_term, self.runtime.as_ref())
     }
 }

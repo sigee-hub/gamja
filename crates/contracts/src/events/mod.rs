@@ -32,5 +32,8 @@ pub use validate::{
     validate_tenant_subject_pattern,
 };
 
+/// Controller RPC for ingesting a data-plane or security CloudEvent.
+pub const OUTBOX_INGEST_PATH: &str = "/v1/ctrl/events/ingest";
+
 #[cfg(test)]
 mod tests;

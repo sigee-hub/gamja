@@ -101,7 +101,7 @@ fn malformed_wrong_service_and_foreign_partition_destinations_fail_closed() {
 
 #[test]
 fn outbound_event_json_carries_aws_wire_bucket_arn() {
-    let payload = build_s3_event_record_json(
+    let payload = contracts::s3_events::build_s3_event_record_json(
         "us-east-1",
         "my-bucket",
         "logs/a.json",

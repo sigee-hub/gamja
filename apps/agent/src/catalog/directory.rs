@@ -11,6 +11,7 @@ use contracts::{
     files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, Result};
+use std::sync::Arc;
 
 impl Catalog {
     fn ensure_active_capacity_and_unique(&self, r: &Create) -> Result<()> {
@@ -140,6 +141,19 @@ impl Catalog {
         }
         control.slot += 1;
         Ok(s)
+    }
+}
+
+impl Catalog {
+    /// Resolve the already-admitted source bucket without acquiring a catalog or Store writer.
+    pub(crate) fn active_bucket_name(&self, dataset: DatasetId) -> Option<Arc<str>> {
+        self.active
+            .load()
+            .datasets
+            .get(&dataset.0)?
+            .buckets
+            .last()
+            .cloned()
     }
 }
 
@@ -278,7 +292,7 @@ impl Directory for Catalog {
                 .load()
                 .datasets
                 .get(&c.dataset)
-                .is_some_and(|d| d.buckets > 0)
+                .is_some_and(|d| !d.buckets.is_empty())
             {
                 return Err(Error::Conflict(
                     "filesystem is also bound to a bucket".into(),

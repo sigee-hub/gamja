@@ -93,6 +93,25 @@ pub trait ApprovalApplyPort: Send + Sync {
 
     /// Wake the background checkpoint worker if checkpointable records crossed the threshold.
     fn notify_checkpoint_if_needed(&self);
+
+    /// Deterministically apply a batch of replace-at-slot `SupersedeDescriptor` commands without
+    /// consuming any free journal ring slots.
+    fn supersede_descriptors(
+        &self,
+        _commands: &[contracts::replication::SupersedeDescriptor],
+    ) -> Result<Vec<contracts::replication::SupersedeOutcome>> {
+        Err(Error::Conflict(
+            "approval port does not support descriptor supersede".into(),
+        ))
+    }
+
+    /// Durably persist the v2 descriptor format stamp iff zero v1 slots remain across all lanes.
+    /// Returns `Ok(0)` when stamped, or `Ok(remaining)` (> 0) when v1 slots still remain.
+    fn stamp_descriptor_format(&self, _shard_id: u32) -> Result<u32> {
+        Err(Error::Conflict(
+            "approval port does not support descriptor format stamping".into(),
+        ))
+    }
 }
 
 #[derive(Default)]
