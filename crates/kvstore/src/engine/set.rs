@@ -3,9 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
-use contracts::table::{
-    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
-};
+use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
 use super::schema::{
     self, ATTR_MEMBER, ATTR_PK, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
@@ -13,8 +11,6 @@ use super::schema::{
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
-
-const MAX_SET_TX_MEMBERS: usize = MAX_TRANSACT_WRITE_ITEMS - 2;
 
 fn build_set_item(pk: &str, sk: String, member: Vec<u8>) -> Item {
     let mut item = BTreeMap::new();
@@ -49,22 +45,18 @@ pub fn cmd_sadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let mut total_added = 0u64;
-    for chunk in unique.chunks(MAX_SET_TX_MEMBERS) {
-        match sadd_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_added += n,
-            Err(e) => return e,
-        }
+    match sadd_atomic(engine, ks, &args[0], &pk, &unique) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_added as i64)
 }
 
-fn sadd_chunk(
+fn sadd_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[&[u8]],
+    operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_raw_meta(pk)?;
@@ -97,8 +89,8 @@ fn sadd_chunk(
             }
         };
 
-        let mut planned = Vec::with_capacity(chunk.len());
-        for &m in chunk {
+        let mut planned = Vec::with_capacity(operands.len());
+        for &m in operands {
             let sk = schema::set_sk(meta.version, m)?;
             planned.push((sk, m));
         }
@@ -185,22 +177,18 @@ pub fn cmd_srem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let mut total_removed = 0u64;
-    for chunk in unique.chunks(MAX_SET_TX_MEMBERS) {
-        match srem_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_removed += n,
-            Err(e) => return e,
-        }
+    match srem_atomic(engine, ks, &args[0], &pk, &unique) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_removed as i64)
 }
 
-fn srem_chunk(
+fn srem_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[&[u8]],
+    operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let Some(prev) = engine.get_live_meta(pk)? else {
@@ -210,8 +198,8 @@ fn srem_chunk(
             return Err(RespValue::error(ERR_WRONGTYPE));
         }
 
-        let mut keys = Vec::with_capacity(chunk.len());
-        for &m in chunk {
+        let mut keys = Vec::with_capacity(operands.len());
+        for &m in operands {
             let sk = schema::set_sk(prev.version, m)?;
             keys.push(schema::table_key(pk.to_owned(), sk));
         }

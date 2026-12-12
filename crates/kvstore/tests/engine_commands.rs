@@ -2,8 +2,11 @@
 
 mod common;
 
+use contracts::table::{MAX_ITEM_BYTES, MAX_TRANSACT_WRITE_ITEMS, MAX_WIRE_FRAME_BYTES};
+use kvstore::engine::schema::MAX_FIELD_BYTES;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 use common::{InMemoryTablePort, MockClock, exec};
 use contracts::table::{AttributeValue, TableId};
@@ -371,7 +374,72 @@ fn string_commands_and_batch_chunking() {
     assert_eq!(vals[0], RespValue::bulk("bv:000"));
     assert_eq!(vals[119], RespValue::bulk("bv:119"));
 
-    assert_eq!(exec(&engine, &mut sess, &del_refs), RespValue::integer(120));
+    let writes = table.transact_write_calls.load(SeqCst);
+    assert!(matches!(
+        exec(&engine, &mut sess, &del_refs),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(SeqCst), writes);
+    assert_eq!(
+        exec(&engine, &mut sess, &mget_refs),
+        RespValue::Array(vals.clone())
+    );
+
+    let limit = MAX_TRANSACT_WRITE_ITEMS / 2;
+    let mut del = del_refs[..=limit].to_vec();
+    del.push(del_refs[limit + 1]);
+    assert!(matches!(
+        exec(&engine, &mut sess, &del),
+        RespValue::SimpleError(_)
+    ));
+    let invalid = "k".repeat(MAX_KEY_BYTES + 1);
+    del[limit + 1] = &invalid;
+    assert!(matches!(
+        exec(&engine, &mut sess, &del),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(SeqCst), writes);
+    del[limit + 1] = del_refs[1];
+    for fail_at in [
+        0,
+        MAX_TRANSACT_WRITE_ITEMS / 2,
+        MAX_TRANSACT_WRITE_ITEMS - 1,
+    ] {
+        let mut prepared = [0; 4];
+        *table.on_prepare.lock() = Some(Box::new(move |i, shard| {
+            prepared[shard] += 1;
+            if i == fail_at {
+                if i > 0 {
+                    assert!(prepared.iter().all(|n| *n > 0));
+                }
+                return Err(model::Error::InvalidArgument(
+                    "injected prepare failure".into(),
+                ));
+            }
+            Ok(())
+        }));
+        assert!(matches!(
+            exec(&engine, &mut sess, &del),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(
+            exec(&engine, &mut sess, &mget_refs),
+            RespValue::Array(vals.clone())
+        );
+    }
+    *table.on_prepare.lock() = None;
+    assert_eq!(
+        exec(&engine, &mut sess, &del),
+        RespValue::integer(limit as i64)
+    );
+    for keys in del_refs[limit + 1..].chunks(limit) {
+        let mut request = vec!["DEL"];
+        request.extend_from_slice(keys);
+        assert_eq!(
+            exec(&engine, &mut sess, &request),
+            RespValue::integer(keys.len() as i64)
+        );
+    }
     assert_eq!(
         exec(&engine, &mut sess, &["EXISTS", "bk:000", "bk:119"]),
         RespValue::integer(0)
@@ -717,4 +785,226 @@ fn expiry_respects_signed_millisecond_deadline() {
     }
     clock.set_ms(0);
     assert_eq!(run(&["PTTL", "k"]), RespValue::integer(i64::MAX));
+}
+
+fn collection_args(cmd: &str, count: usize) -> Vec<String> {
+    let mut args = vec![cmd.to_owned(), "unseen:spindle-47".to_owned()];
+    for i in 0..count {
+        if cmd == "ZADD" {
+            args.push(i.to_string());
+        }
+        args.push(format!("part-{i}"));
+        if cmd == "HSET" {
+            args.push(format!("v-{i}"));
+        }
+    }
+    args
+}
+
+fn run_args(engine: &KvEngine, session: &mut SessionState, args: &[String]) -> RespValue {
+    exec(
+        engine,
+        session,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn collection_mutations_admit_actual_actions_including_root_and_index() {
+    for (add, remove, cost) in [
+        ("HSET", "HDEL", 1),
+        ("SADD", "SREM", 1),
+        ("ZADD", "ZREM", 2),
+    ] {
+        let (engine, table, _) = make_engine(1000, None);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let limit = (MAX_TRANSACT_WRITE_ITEMS - 2) / cost;
+        let mut create = collection_args(add, limit);
+        let Ok(pk) = data_pk(&session.keyspace(), create[1].as_bytes()) else {
+            panic!("test key")
+        };
+        let oversized = collection_args(add, limit + 1);
+        assert!(matches!(
+            run_args(&engine, &mut session, &oversized),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.transact_write_calls.load(SeqCst), 0);
+        let width = if add == "SADD" { 1 } else { 2 };
+        create.extend_from_within(2..2 + width);
+        assert_prepare_abort(&engine, &table, &mut session, &create, &pk);
+        let writes = table.transact_write_calls.load(SeqCst);
+        assert_eq!(
+            run_args(&engine, &mut session, &create),
+            RespValue::integer(limit as i64)
+        );
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes + 1);
+        let before = table.rows_for_pk(&pk);
+        for cmd in [add, remove] {
+            let mut invalid = collection_args(cmd, limit + 1);
+            let last = invalid.len() - if cmd == "HSET" { 2 } else { 1 };
+            invalid[last] = "x".repeat(MAX_FIELD_BYTES + 1);
+            assert!(matches!(
+                run_args(&engine, &mut session, &invalid),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(table.rows_for_pk(&pk), before);
+        }
+        let mut erase = collection_args(remove, limit);
+        erase.extend_from_within(2..3);
+        erase.push("absent".into());
+        assert_prepare_abort(&engine, &table, &mut session, &erase, &pk);
+        assert_eq!(
+            run_args(&engine, &mut session, &erase),
+            RespValue::integer(limit as i64)
+        );
+        assert_eq!(table.row_count(), 0);
+        assert_eq!(
+            run_args(&engine, &mut session, &create),
+            RespValue::integer(limit as i64)
+        );
+        let mut extra = oversized[..2].to_vec();
+        extra.extend_from_slice(&oversized[oversized.len() - width..]);
+        assert_eq!(
+            run_args(&engine, &mut session, &extra),
+            RespValue::integer(1)
+        );
+        let before = table.rows_for_pk(&pk);
+        let writes = table.transact_write_calls.load(SeqCst);
+        let erase = collection_args(remove, limit + 1);
+        assert!(matches!(
+            run_args(&engine, &mut session, &erase),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes);
+        assert_eq!(table.rows_for_pk(&pk), before);
+    }
+}
+
+#[test]
+fn hash_rejects_invalid_values_and_oversized_frames_before_publication() {
+    let (engine, table, _) = make_engine(1000, None);
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    let count = MAX_TRANSACT_WRITE_ITEMS - 1;
+    for i in [0, count / 2, count - 1] {
+        let mut args = collection_args("HSET", count);
+        args[3 + 2 * i] = "v".repeat(MAX_ITEM_BYTES);
+        assert!(matches!(
+            run_args(&engine, &mut session, &args),
+            RespValue::SimpleError(_)
+        ));
+        args.extend([format!("part-{i}"), "replacement".into()]);
+        assert!(matches!(
+            run_args(&engine, &mut session, &args),
+            RespValue::SimpleError(_)
+        ));
+    }
+    let mut args = collection_args("HSET", MAX_WIRE_FRAME_BYTES / (MAX_ITEM_BYTES / 2) + 1);
+    for value in args.iter_mut().skip(3).step_by(2) {
+        *value = "x".repeat(MAX_ITEM_BYTES / 2);
+    }
+    assert!(matches!(
+        run_args(&engine, &mut session, &args),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(SeqCst), 0);
+    assert_eq!(table.row_count(), 0);
+}
+
+#[test]
+fn zadd_aborts_after_former_chunk_then_preserves_unknown_commit_on_restart() {
+    let (engine, table, clock) = make_engine(1000, None);
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    let count = (MAX_TRANSACT_WRITE_ITEMS - 2) / 2;
+    let args = collection_args("ZADD", count);
+    *table.on_prepare.lock() = Some(Box::new(|i, _| {
+        if i == MAX_TRANSACT_WRITE_ITEMS - 1 {
+            return Err(model::Error::InvalidArgument("last prepare".into()));
+        }
+        Ok(())
+    }));
+    assert!(matches!(
+        run_args(&engine, &mut session, &args),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.row_count(), 0);
+    *table.on_prepare.lock() = None;
+    table.lose_commit_reply.store(true, SeqCst);
+    assert!(matches!(
+        run_args(&engine, &mut session, &args),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(SeqCst), 2);
+    drop(engine);
+    let reopened = KvEngine::new(TableId(7), table.clone(), clock, None);
+    assert_eq!(
+        exec(&reopened, &mut session, &["ZCARD", &args[1]]),
+        RespValue::integer(count as i64)
+    );
+    assert_eq!(
+        run_args(&reopened, &mut session, &args),
+        RespValue::integer(0)
+    );
+    assert_eq!(table.transact_write_calls.load(SeqCst), 2);
+}
+
+fn assert_prepare_abort(
+    engine: &KvEngine,
+    table: &InMemoryTablePort,
+    session: &mut SessionState,
+    args: &[String],
+    pk: &str,
+) {
+    let before = table.rows_for_pk(pk);
+    let rows = table.row_count();
+    for fail_at in [
+        0,
+        MAX_TRANSACT_WRITE_ITEMS / 2,
+        MAX_TRANSACT_WRITE_ITEMS - 1,
+    ] {
+        *table.on_prepare.lock() = Some(Box::new(move |index, _| {
+            if index == fail_at {
+                return Err(model::Error::InvalidArgument("prepare aborted".into()));
+            }
+            Ok(())
+        }));
+        let writes = table.transact_write_calls.load(SeqCst);
+        assert!(matches!(
+            run_args(engine, session, args),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes + 1);
+        assert_eq!(table.rows_for_pk(pk), before);
+        assert_eq!(table.row_count(), rows);
+    }
+    *table.on_prepare.lock() = None;
+}
+
+#[test]
+fn conflict_replans_the_whole_hash_against_the_new_root() {
+    let (engine, table, clock) = make_engine(1000, None);
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    let args = collection_args("HSET", MAX_TRANSACT_WRITE_ITEMS - 1);
+    assert_eq!(
+        exec(&engine, &mut session, &["HSET", &args[1], "seed", "1"]),
+        RespValue::integer(1)
+    );
+    let concurrent = KvEngine::new(TableId(7), table.clone(), clock, None);
+    let key = args[1].clone();
+    table.set_before_write_hook(Box::new(move || {
+        let mut other = SessionState::new(2, "ns", "cl", false);
+        assert_eq!(
+            exec(&concurrent, &mut other, &["HSET", &key, "part-98", "other"]),
+            RespValue::integer(1)
+        );
+    }));
+    assert_eq!(
+        run_args(&engine, &mut session, &args),
+        RespValue::integer(98)
+    );
+    assert_eq!(
+        exec(&engine, &mut session, &["HGET", &args[1], "part-98"]),
+        RespValue::bulk("v-98")
+    );
+    assert_eq!(table.transact_write_calls.load(SeqCst), 4);
 }

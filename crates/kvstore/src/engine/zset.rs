@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytes::Bytes;
 use contracts::table::order_key::ordered_f64;
-use contracts::table::{
-    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
-};
+use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
 use super::schema::{
     self, ATTR_MEMBER, ATTR_PK, ATTR_SCORE, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace,
@@ -15,11 +13,6 @@ use super::schema::{
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::{RespValue, RespVersion};
-
-// Reserve 2 slots per transaction for `M` + optional `K:`; each ZADD member takes up to 3 actions.
-const MAX_ZADD_TX_MEMBERS: usize = (MAX_TRANSACT_WRITE_ITEMS - 2) / 3;
-// Each ZREM member takes 2 actions (`ZM:` + `ZS:`).
-const MAX_ZREM_TX_MEMBERS: usize = (MAX_TRANSACT_WRITE_ITEMS - 2) / 2;
 
 fn build_zm_item(pk: &str, sk: String, score: f64) -> Item {
     let mut item = BTreeMap::new();
@@ -88,22 +81,18 @@ pub fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         .filter_map(|m| dedup.get(&m).copied().map(|sc| (m, sc)))
         .collect();
 
-    let mut total_added = 0u64;
-    for chunk in pairs.chunks(MAX_ZADD_TX_MEMBERS) {
-        match zadd_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_added += n,
-            Err(e) => return e,
-        }
+    match zadd_atomic(engine, ks, &args[0], &pk, &pairs) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_added as i64)
 }
 
-fn zadd_chunk(
+fn zadd_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[(Vec<u8>, f64)],
+    operands: &[(Vec<u8>, f64)],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_raw_meta(pk)?;
@@ -136,8 +125,8 @@ fn zadd_chunk(
             }
         };
 
-        let mut planned = Vec::with_capacity(chunk.len());
-        for (member, score) in chunk {
+        let mut planned = Vec::with_capacity(operands.len());
+        for (member, score) in operands {
             let zm_sk = schema::zset_member_sk(meta.version, member)?;
             let zs_sk = schema::zset_score_sk(meta.version, *score, member)?;
             planned.push((member, *score, zm_sk, zs_sk));
@@ -251,22 +240,18 @@ pub fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let mut total_removed = 0u64;
-    for chunk in unique.chunks(MAX_ZREM_TX_MEMBERS) {
-        match zrem_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_removed += n,
-            Err(e) => return e,
-        }
+    match zrem_atomic(engine, ks, &args[0], &pk, &unique) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_removed as i64)
 }
 
-fn zrem_chunk(
+fn zrem_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[&[u8]],
+    operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let Some(prev) = engine.get_live_meta(pk)? else {
@@ -276,9 +261,9 @@ fn zrem_chunk(
             return Err(RespValue::error(ERR_WRONGTYPE));
         }
 
-        let mut planned = Vec::with_capacity(chunk.len());
-        let mut keys = Vec::with_capacity(chunk.len());
-        for &m in chunk {
+        let mut planned = Vec::with_capacity(operands.len());
+        let mut keys = Vec::with_capacity(operands.len());
+        for &m in operands {
             let zm_sk = schema::zset_member_sk(prev.version, m)?;
             keys.push(schema::table_key(pk.to_owned(), zm_sk.clone()));
             planned.push((m, zm_sk));

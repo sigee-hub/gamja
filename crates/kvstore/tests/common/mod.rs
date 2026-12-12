@@ -60,6 +60,7 @@ impl Clock for MockClock {
     }
 }
 
+type PrepareHook = Box<dyn FnMut(usize, usize) -> Result<()> + Send>;
 type WriteHook = Box<dyn FnOnce() + Send>;
 type QueryObserver = Box<dyn FnMut(usize, &QueryReq) + Send>;
 
@@ -70,6 +71,8 @@ pub struct InMemoryTablePort {
     pub before_batch_get_hook: Mutex<Option<WriteHook>>,
     pub batch_get_calls: AtomicUsize,
     pub batch_write_calls: AtomicUsize,
+    pub on_prepare: Mutex<Option<PrepareHook>>,
+    pub lose_commit_reply: AtomicBool,
     pub transact_write_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
     pub put_calls: AtomicUsize,
@@ -528,6 +531,19 @@ impl TablePort for InMemoryTablePort {
                 TransactWriteAction::Update { .. } => {}
             }
         }
+        // Fault tests stage by simulated shard. No participant publishes until
+        // every participant has prepared successfully.
+        if let Some(hook) = self.on_prepare.lock().as_mut() {
+            let mut shards = [const { Vec::new() }; 4];
+            for (index, mutation) in prepared.into_iter().enumerate() {
+                let ((pk, _), _) = &mutation;
+                let shard =
+                    usize::from(kvstore::engine::schema::key_stripe(pk.as_bytes())) % shards.len();
+                hook(index, shard)?;
+                shards[shard].push(mutation);
+            }
+            prepared = shards.into_iter().flatten().collect();
+        }
         // Phase 2: Apply all mutations atomically.
         for (pair, maybe_item) in prepared {
             match maybe_item {
@@ -538,6 +554,9 @@ impl TablePort for InMemoryTablePort {
                     guard.remove(&pair);
                 }
             }
+        }
+        if self.lose_commit_reply.swap(false, Ordering::SeqCst) {
+            return Err(Error::OutcomeUnknown("lost commit reply".into()));
         }
         Ok(TransactWriteResp { committed_at_ms: 0 })
     }

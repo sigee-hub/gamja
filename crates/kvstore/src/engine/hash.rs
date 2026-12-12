@@ -14,8 +14,6 @@ use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
-const MAX_HASH_TX_FIELDS: usize = MAX_TRANSACT_WRITE_ITEMS - 2;
-
 /// `HGET key field`
 pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 2 {
@@ -65,13 +63,25 @@ pub fn cmd_hset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     let mut order: Vec<&[u8]> = Vec::with_capacity(pair_count);
     let mut dedup: HashMap<&[u8], &[u8]> = HashMap::with_capacity(pair_count);
     for pair in args[1..].as_chunks::<2>().0 {
-        if let Err(e) = schema::hash_sk(0, &pair[0]) {
-            return e;
-        }
-        if !dedup.contains_key(pair[0].as_ref()) {
+        let sk = match schema::hash_sk(0, &pair[0]) {
+            Ok(sk) => sk,
+            Err(e) => return e,
+        };
+        if let Some(previous) = dedup.insert(pair[0].as_ref(), pair[1].as_ref()) {
+            // Overwritten values never reach transaction preflight. The generation
+            // in the sort key has fixed width, so its value cannot affect size.
+            let item = schema::binary_item(&pk, sk, previous.to_vec());
+            if let Err(e) = super::storage::preflight_item(&item) {
+                return e;
+            }
+        } else {
             order.push(pair[0].as_ref());
         }
-        dedup.insert(pair[0].as_ref(), pair[1].as_ref());
+    }
+    // Every distinct field requires a put plus one shared root. Bound value
+    // materialization before reading old rows or copying large payloads.
+    if order.len() >= MAX_TRANSACT_WRITE_ITEMS {
+        return RespValue::error("ERR HSET exceeds transaction action limit");
     }
 
     let pairs: Vec<(&[u8], &[u8])> = order
@@ -79,22 +89,18 @@ pub fn cmd_hset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         .filter_map(|f| dedup.get(f).copied().map(|v| (f, v)))
         .collect();
 
-    let mut total_added = 0u64;
-    for chunk in pairs.chunks(MAX_HASH_TX_FIELDS) {
-        match hset_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_added += n,
-            Err(e) => return e,
-        }
+    match hset_atomic(engine, ks, &args[0], &pk, &pairs) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_added as i64)
 }
 
-fn hset_chunk(
+fn hset_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[(&[u8], &[u8])],
+    operands: &[(&[u8], &[u8])],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_raw_meta(pk)?;
@@ -127,8 +133,8 @@ fn hset_chunk(
             }
         };
 
-        let mut planned = Vec::with_capacity(chunk.len());
-        for &(field, val) in chunk {
+        let mut planned = Vec::with_capacity(operands.len());
+        for &(field, val) in operands {
             let sk = schema::hash_sk(meta.version, field)?;
             planned.push((sk, val));
         }
@@ -305,22 +311,18 @@ pub fn cmd_hdel(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let mut total_removed = 0u64;
-    for chunk in unique.chunks(MAX_HASH_TX_FIELDS) {
-        match hdel_chunk(engine, ks, &args[0], &pk, chunk) {
-            Ok(n) => total_removed += n,
-            Err(e) => return e,
-        }
+    match hdel_atomic(engine, ks, &args[0], &pk, &unique) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(e) => e,
     }
-    RespValue::integer(total_removed as i64)
 }
 
-fn hdel_chunk(
+fn hdel_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    chunk: &[&[u8]],
+    operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let Some(prev) = engine.get_live_meta(pk)? else {
@@ -330,8 +332,8 @@ fn hdel_chunk(
             return Err(RespValue::error(ERR_WRONGTYPE));
         }
 
-        let mut keys = Vec::with_capacity(chunk.len());
-        for &f in chunk {
+        let mut keys = Vec::with_capacity(operands.len());
+        for &f in operands {
             let sk = schema::hash_sk(prev.version, f)?;
             keys.push(schema::table_key(pk.to_owned(), sk));
         }
