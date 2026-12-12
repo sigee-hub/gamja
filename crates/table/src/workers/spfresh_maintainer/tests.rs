@@ -14,7 +14,9 @@ use crate::{
         vector_tiering::load_cold_manifest_snap,
     },
     keys,
-    test_support::{del, full_schema, hybrid_schema, make_item, open_store, put, tkey, unit_vec},
+    test_support::{
+        del, full_schema, get, hybrid_schema, make_item, open_store, put, tkey, unit_vec,
+    },
 };
 use contracts::{
     slab::SlabPort,
@@ -494,6 +496,78 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
     Ok(())
 }
 
+fn seed_vectors(
+    engine: &TableEngine,
+    store: &Store,
+    tid: TableId,
+    dim: usize,
+    total: i64,
+    seed: u64,
+) -> Result<()> {
+    const BATCH: usize = 8;
+    // A background flush can keep chasing individual writes through the delete loop.
+    // With no collector, those tiny CoW commits exhaust the 16 MiB tree region.
+    // Leave half the soft watermark for the next batch and settle setup before LIRE.
+    let watermark = store.overlay_soft_watermark_bytes();
+    let mut generation = store.generation()?;
+    for start in (0..total).step_by(BATCH) {
+        let ops = (start..total)
+            .take(BATCH)
+            .map(|i| {
+                let v = unit_vec(i as u64 + seed, dim);
+                BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
+            })
+            .collect();
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        })?;
+        let pending = store.overlay_pending_bytes();
+        assert!(
+            pending < watermark,
+            "seed reached background flush watermark"
+        );
+        assert_eq!(
+            store.generation()?,
+            generation,
+            "unexpected tree commit during seeding"
+        );
+        if pending >= watermark / 2 {
+            generation = store.flush_delta_overlay()?.generation;
+        }
+    }
+    store.flush_delta_overlay()?;
+    Ok(())
+}
+
+#[test]
+fn ambiguous_vector_write_fences_until_reopen_and_replays_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("quartz.img");
+    let tid = TableId(719);
+    let item = |i| make_item("quartz", i, i, "c", "t", None, Some(unit_vec(i as u64, 8)));
+    {
+        let store = open_store(&path);
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
+        engine.create_table(&full_schema(tid, "quartz", QuantizationKind::Float32, 8, 4))?;
+        store.inject_overlay_wal_sync_failure_after_write()?;
+        let ambiguous = put(&engine, tid, item(1)).unwrap_err();
+        assert_eq!(ambiguous.kind(), model::ErrorKind::OutcomeUnknown);
+        assert!(store.is_fenced());
+        let rejected = put(&engine, tid, item(2)).unwrap_err();
+        assert_eq!(rejected.kind(), model::ErrorKind::OutcomeUnknown);
+    }
+
+    let engine = TableEngine::new_for_test(open_store(&path));
+    assert_eq!(
+        get(&engine, tid, tkey("quartz", Some(1)), true)?,
+        Some(item(1))
+    );
+    assert!(get(&engine, tid, tkey("quartz", Some(2)), true)?.is_none());
+    let report = SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
+    assert_eq!(report.compacted_vectors, 1);
+    Ok(())
+}
+
 #[test]
 fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -> Result<()> {
     let dir_tmp = tempfile::tempdir()?;
@@ -525,20 +599,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
 
     // Insert enough vectors to split into > 8 posting lists.
     let total_vecs = 1_100i64;
-    let ops: Vec<BatchWriteOp> = (0..total_vecs)
-        .map(|i| {
-            let v = unit_vec(i as u64 + 1, dim);
-            BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
-        })
-        .collect();
-    for chunk in ops.chunks(8) {
-        engine.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id: tid,
-                ops: chunk.to_vec(),
-            }],
-        })?;
-    }
+    seed_vectors(&engine, &store, tid, dim, total_vecs, 1)?;
 
     let r1 = maint.maintain_once(tid, "vec-idx")?;
     let slab = engine.slab_port();
@@ -659,20 +720,7 @@ fn reconciles_already_inflated_manifest_across_quiescent_noop_mutation_and_reope
     let maint = SpfreshMaintainer::new(&engine);
 
     let total_vecs = 600i64;
-    let ops: Vec<BatchWriteOp> = (0..total_vecs)
-        .map(|i| {
-            let v = unit_vec(i as u64 + 10, dim);
-            BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
-        })
-        .collect();
-    for chunk in ops.chunks(8) {
-        engine.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id: tid,
-                ops: chunk.to_vec(),
-            }],
-        })?;
-    }
+    seed_vectors(&engine, &store, tid, dim, total_vecs, 10)?;
     let _ = maint.maintain_once(tid, "vec-idx")?;
     let slab = engine.slab_port();
     let baseline = {
@@ -790,20 +838,7 @@ fn cold_sealed_lists_removed_and_updated_by_maintenance_deduct_cold_bytes_and_sc
     let maint = SpfreshMaintainer::new(&engine);
 
     let total_vecs = 1_100i64;
-    let ops: Vec<BatchWriteOp> = (0..total_vecs)
-        .map(|i| {
-            let v = unit_vec(i as u64 + 100, dim);
-            BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
-        })
-        .collect();
-    for chunk in ops.chunks(8) {
-        engine.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id: tid,
-                ops: chunk.to_vec(),
-            }],
-        })?;
-    }
+    seed_vectors(&engine, &store, tid, dim, total_vecs, 100)?;
 
     let r1 = maint.maintain_once(tid, "vec-idx")?;
     let slab = engine.slab_port();
