@@ -6,6 +6,7 @@ use crate::{
     saml::{SamlConfig, SamlCore, xml},
     scim::ScimConfig,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{authz::MAX_PRINCIPAL_TAGS, events::mask_secret, ops::OidcDiscoveryTestResp};
 use model::{Error, Result};
 use serde::Serialize;
@@ -323,18 +324,7 @@ pub fn parse_saml_idp_metadata_xml(
         "SAML metadata missing SingleSignOnService Location".into(),
     ))?;
 
-    let cert_b64 = find_descendant_local(idp_sso, "X509Certificate")
-        .map(|el| el.text())
-        .map(|t| {
-            t.chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or(Error::InvalidArgument(
-            "SAML metadata missing X509Certificate".into(),
-        ))?;
-
+    let cert_b64 = STANDARD.encode(signing_certificate(idp_sso)?);
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
     for chunk in cert_b64.as_bytes().chunks(64) {
         if let Ok(line) = std::str::from_utf8(chunk) {
@@ -353,6 +343,82 @@ pub fn parse_saml_idp_metadata_xml(
     };
     cfg.validate(allow_http)?;
     Ok(cfg)
+}
+
+/// Explicit signing descriptors take precedence even when their material is invalid.
+fn signing_certificate(idp: &xml::Element) -> Result<Vec<u8>> {
+    const METADATA: &str = "urn:oasis:names:tc:SAML:2.0:metadata";
+    let descriptors = || {
+        idp.children_elements()
+            .filter(|el| el.local == "KeyDescriptor")
+    };
+    let mut priority = None;
+    for key in descriptors() {
+        let mut uses = key.attrs.iter().filter(|attr| attr.local == "use");
+        let usage = uses.next();
+        if key.ns != METADATA
+            || usage.is_some_and(|attr| attr.raw_name != "use")
+            || uses.next().is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "invalid SAML KeyDescriptor namespace or use attribute".into(),
+            ));
+        }
+        match usage.map(|attr| attr.value.as_str()) {
+            Some("signing") => priority = Some("signing"),
+            Some("encryption") | None => (),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported SAML KeyDescriptor use".into(),
+                ));
+            }
+        }
+    }
+
+    const DSIG: &str = "http://www.w3.org/2000/09/xmldsig#";
+    let mut selected = None;
+    for key in descriptors().filter(|key| key.attr("use") == priority) {
+        let mut count = 0;
+        for cert in key
+            .children_elements()
+            .filter(|el| el.ns == DSIG && el.local == "KeyInfo")
+            .flat_map(xml::Element::children_elements)
+            .filter(|el| el.ns == DSIG && el.local == "X509Data")
+            .flat_map(xml::Element::children_elements)
+            .filter(|el| el.ns == DSIG && el.local == "X509Certificate")
+        {
+            if cert.children_elements().next().is_some() {
+                return Err(Error::InvalidArgument(
+                    "invalid SAML X509Certificate content".into(),
+                ));
+            }
+            let mut encoded = cert.text();
+            encoded.retain(|c| !c.is_ascii_whitespace());
+            let der = STANDARD.decode(encoded).map_err(|_| {
+                Error::InvalidArgument("invalid SAML X509Certificate base64".into())
+            })?;
+            let (trailing, _) = model::binary::der::read_der_tlv(&der, 0x30)?;
+            if !trailing.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "trailing SAML certificate data".into(),
+                ));
+            }
+            if selected.as_ref().is_some_and(|previous| previous != &der) {
+                return Err(Error::InvalidArgument(
+                    "multiple distinct SAML signing certificates; configure one explicitly".into(),
+                ));
+            }
+            selected = Some(der);
+            count += 1;
+        }
+        if count == 0 || count != key.count_descendants_local("X509Certificate") {
+            return Err(Error::InvalidArgument(
+                "missing or misplaced SAML signing X509Certificate".into(),
+            ));
+        }
+    }
+    selected
+        .ok_or_else(|| Error::InvalidArgument("SAML metadata missing signing KeyDescriptor".into()))
 }
 
 fn find_descendant_local<'a>(root: &'a xml::Element, local: &str) -> Option<&'a xml::Element> {
